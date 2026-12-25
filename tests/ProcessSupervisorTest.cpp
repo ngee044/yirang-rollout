@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include "TemporaryDirectory.h"
+
 #include "PosixProcessSupervisor.h"
 #include "ProcessIdentity.h"
 
@@ -11,7 +13,6 @@
 #include <sstream>
 #include <string>
 #include <thread>
-#include <random>
 
 #include <unistd.h>
 #include <sys/wait.h>
@@ -59,56 +60,7 @@ namespace
 		return last;
 	}
 
-	class TemporaryDirectory
-	{
-	public:
-		TemporaryDirectory()
-		{
-			static int sequence = 0;
-			static const auto token = std::to_string(std::random_device{}());
-			path_ = std::filesystem::temp_directory_path() / ("yirang-process-test-" + token + "-" + std::to_string(++sequence));
-
-			std::error_code error;
-			std::filesystem::create_directories(path_, error);
-		}
-
-		~TemporaryDirectory()
-		{
-			std::error_code error;
-			std::filesystem::remove_all(path_, error);
-		}
-
-		auto path(void) const -> std::filesystem::path { return path_; }
-
-		auto read(const std::string& name) const -> std::string
-		{
-			std::ifstream stream(path_ / name, std::ios::binary);
-
-			std::ostringstream buffer;
-			buffer << stream.rdbuf();
-
-			return buffer.str();
-		}
-
-		auto wait_for(const std::string& name, std::chrono::seconds timeout) const -> bool
-		{
-			const auto deadline = std::chrono::steady_clock::now() + timeout;
-			while (std::chrono::steady_clock::now() < deadline)
-			{
-				if (std::filesystem::exists(path_ / name))
-				{
-					return true;
-				}
-
-				std::this_thread::sleep_for(std::chrono::milliseconds(10));
-			}
-
-			return false;
-		}
-
-	private:
-		std::filesystem::path path_;
-	};
+	using TestSupport::TemporaryDirectory;
 }
 
 TEST(ProcessSupervisorTest, StartsAndStopsProcess)
@@ -159,7 +111,7 @@ TEST(ProcessSupervisorTest, ForcesTerminationWhenGracefulIsIgnored)
 	PosixProcessSupervisor supervisor;
 	const TemporaryDirectory directory;
 
-	const auto handle = supervisor.start({ kShell, { "-c", "trap '' TERM; : > ready; while :; do sleep 0.2; done" }, directory.path().string(), {} });
+	const auto handle = supervisor.start({ kShell, { "-c", "trap '' TERM; : > ready; while :; do sleep 0.2; done" }, directory.path(), {} });
 	ASSERT_TRUE(handle.has_value()) << (handle.has_value() ? "" : handle.error());
 	ASSERT_TRUE(directory.wait_for("ready", std::chrono::seconds(5)));
 
@@ -179,7 +131,7 @@ TEST(ProcessSupervisorTest, StopsStubbornDescendantsAfterTheLeaderExitsOnTerm)
 	const TemporaryDirectory directory;
 	const auto command = "trap 'exit 0' TERM; /bin/sh -c 'trap \"\" TERM; echo $$ > child.pid; : > child.ready; while :; do sleep 0.1; done' & wait";
 
-	const auto handle = supervisor.start({ kShell, { "-c", command }, directory.path().string(), {} });
+	const auto handle = supervisor.start({ kShell, { "-c", command }, directory.path(), {} });
 	ASSERT_TRUE(handle.has_value()) << (handle.has_value() ? "" : handle.error());
 	const ProcessGroupGuard guard{ static_cast<pid_t>(handle.value().id) };
 	ASSERT_TRUE(directory.wait_for("child.ready", std::chrono::seconds(5)));
@@ -199,13 +151,18 @@ TEST(ProcessSupervisorTest, StopsStubbornDescendantsWhenTheLeaderAlreadyExited)
 	const auto command = "/bin/sh -c 'trap \"\" TERM; echo $$ > child.pid; : > child.ready; while :; do sleep 0.1; done' & "
 						 "until [ -f child.ready ]; do sleep 0.01; done; exit 0";
 
-	const auto handle = supervisor.start({ kShell, { "-c", command }, directory.path().string(), {} });
+	const auto handle = supervisor.start({ kShell, { "-c", command }, directory.path(), {} });
 	ASSERT_TRUE(handle.has_value()) << (handle.has_value() ? "" : handle.error());
 	const ProcessGroupGuard guard{ static_cast<pid_t>(handle.value().id) };
 	ASSERT_TRUE(directory.wait_for("child.ready", std::chrono::seconds(5)));
 	ASSERT_EQ(wait_until_finished(supervisor, handle.value(), std::chrono::seconds(5)).state, ProcessState::Exited);
 	const auto child = static_cast<pid_t>(std::stoll(directory.read("child.pid")));
 	ASSERT_EQ(::kill(child, 0), 0);
+
+	PosixProcessSupervisor successor;
+	const auto adopted = successor.adopt(*handle);
+	ASSERT_FALSE(adopted.has_value());
+	EXPECT_NE(adopted.error(), kRecordedProcessGone);
 
 	const auto stopped = supervisor.stop(handle.value(), std::chrono::seconds(1));
 	ASSERT_TRUE(stopped.has_value()) << (stopped.has_value() ? "" : stopped.error());
@@ -243,14 +200,14 @@ TEST(ProcessSupervisorTest, AppliesWorkingDirectory)
 	PosixProcessSupervisor supervisor;
 	const TemporaryDirectory directory;
 
-	const auto handle = supervisor.start({ kShell, { "-c", "pwd > pwd.txt" }, directory.path().string(), {} });
+	const auto handle = supervisor.start({ kShell, { "-c", "pwd > pwd.txt" }, directory.path(), {} });
 	ASSERT_TRUE(handle.has_value()) << (handle.has_value() ? "" : handle.error());
 
 	const auto status = wait_until_finished(supervisor, handle.value(), std::chrono::seconds(5));
 	ASSERT_EQ(status.state, ProcessState::Exited);
 
 	const auto recorded = directory.read("pwd.txt");
-	EXPECT_NE(recorded.find(directory.path().filename().string()), std::string::npos);
+	EXPECT_NE(recorded.find(directory.root().filename().string()), std::string::npos);
 }
 
 TEST(ProcessSupervisorTest, AppliesEnvironmentOverrides)
@@ -258,8 +215,7 @@ TEST(ProcessSupervisorTest, AppliesEnvironmentOverrides)
 	PosixProcessSupervisor supervisor;
 	const TemporaryDirectory directory;
 
-	const auto handle
-		= supervisor.start({ kShell, { "-c", "printf '%s' \"$YIRANG_RELEASE_ID\" > env.txt" }, directory.path().string(), { { "YIRANG_RELEASE_ID", "rel_230" } } });
+	const auto handle = supervisor.start({ kShell, { "-c", "printf '%s' \"$YIRANG_RELEASE_ID\" > env.txt" }, directory.path(), { { "YIRANG_RELEASE_ID", "rel_230" } } });
 	ASSERT_TRUE(handle.has_value()) << (handle.has_value() ? "" : handle.error());
 
 	const auto status = wait_until_finished(supervisor, handle.value(), std::chrono::seconds(5));
@@ -341,7 +297,7 @@ TEST(ProcessSupervisorTest, AdoptedProcessIsReportedRunningAndCanBeStopped)
 	PosixProcessSupervisor owner;
 	const TemporaryDirectory directory;
 
-	const auto handle = owner.start({ kShell, { "-c", "trap '' TERM; : > ready; while :; do sleep 0.2; done" }, directory.path().string(), {} });
+	const auto handle = owner.start({ kShell, { "-c", "trap '' TERM; : > ready; while :; do sleep 0.2; done" }, directory.path(), {} });
 	ASSERT_TRUE(handle.has_value()) << (handle.has_value() ? "" : handle.error());
 	ASSERT_TRUE(directory.wait_for("ready", std::chrono::seconds(5)));
 
@@ -368,7 +324,7 @@ TEST(ProcessSupervisorTest, AdoptsAndStopsAProcessItDidNotStart)
 	int channel[2] = { -1, -1 };
 	ASSERT_EQ(::pipe(channel), 0);
 
-	const auto command = "cd '" + directory.path().string() + "' && trap '' TERM; : > ready; while :; do sleep 0.2; done";
+	const auto command = "cd '" + directory.path() + "' && trap '' TERM; : > ready; while :; do sleep 0.2; done";
 
 	const pid_t intermediate = ::fork();
 	ASSERT_GE(intermediate, 0);
@@ -383,8 +339,8 @@ TEST(ProcessSupervisorTest, AdoptsAndStopsAProcessItDidNotStart)
 			::_exit(127);
 		}
 
-		(void)::write(channel[1], &forked, sizeof(forked));
-		::_exit(forked > 0 ? 0 : 1);
+		const auto written = ::write(channel[1], &forked, sizeof(forked));
+		::_exit(forked > 0 && written == sizeof(forked) ? 0 : 1);
 	}
 
 	::close(channel[1]);
@@ -456,4 +412,27 @@ TEST(ProcessIdentityTest, BootIdentityIsPresentAndStable)
 	const auto second = boot_identity();
 	ASSERT_TRUE(second.has_value());
 	EXPECT_EQ(first.value(), second.value());
+}
+
+TEST(ProcessSupervisorTest, RejectsLaunchBeforeExecutableCanRun)
+{
+	TestSupport::TemporaryDirectory directory;
+	PosixProcessSupervisor supervisor;
+	ProcessStartOptions options{ kShell, { "-c", "echo started > started.txt" }, directory.path(), {} };
+	bool prepared = false;
+	options.before_exec = [&](const ProcessHandle& child) -> std::expected<void, std::string>
+	{
+		prepared = child.id > 1 && child.start_token && start_token(child.id).value_or(0) == child.start_token;
+		EXPECT_FALSE(std::filesystem::exists(directory.path("started.txt")));
+		return std::unexpected("record unavailable");
+	};
+	auto result = supervisor.start(options);
+	if (result)
+	{
+		supervisor.stop(*result, std::chrono::seconds(1));
+	}
+	ASSERT_FALSE(result.has_value());
+	EXPECT_TRUE(prepared);
+	EXPECT_EQ(result.error(), "record unavailable");
+	EXPECT_FALSE(std::filesystem::exists(directory.path("started.txt")));
 }

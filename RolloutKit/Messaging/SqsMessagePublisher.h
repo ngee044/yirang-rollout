@@ -20,10 +20,7 @@ namespace Messaging
 
 		auto send(const std::string& queue_url, const std::string& body) -> std::expected<void, std::string> override;
 
-		auto options(void) const -> QueueOptions;
-
 	private:
-		QueueOptions options_;
 		std::unique_ptr<AWSService::AWSSQSPublisher> publisher_;
 	};
 }

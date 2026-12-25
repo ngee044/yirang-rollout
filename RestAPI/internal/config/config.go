@@ -1,20 +1,24 @@
 package config
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 )
 
 type DeviceQueue struct {
-	Name  string `json:"name"`
-	URL   string `json:"url"`
-	Group string `json:"group"`
+	SenderID string `json:"sender_id,omitempty"`
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	Group    string `json:"group"`
 }
 
 type Config struct {
@@ -29,8 +33,9 @@ type Config struct {
 	AWSRegion   string
 	AWSEndpoint string
 
-	DeviceQueues   []DeviceQueue
-	ResultQueueURL string
+	DeviceQueues      []DeviceQueue
+	ResultQueueURL    string
+	ResultHistoryPath string
 
 	ResultBatchSize int
 
@@ -71,7 +76,19 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	resultQueue := os.Getenv("RESULT_QUEUE_URL")
+	historyPath := os.Getenv("RESULT_HISTORY_PATH")
+	if historyPath == "" {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			return nil, fmt.Errorf("set RESULT_HISTORY_PATH: %w", err)
+		}
+		identity := sha256.Sum256([]byte(os.Getenv("AWS_ENDPOINT_URL") + "\n" + resultQueue))
+		historyPath = filepath.Join(base, "yirang-rollout", fmt.Sprintf("results-%x.json", identity))
+	}
+
 	cfg := &Config{
+		ResultHistoryPath: historyPath,
 		BindAddress:       envString("BIND_ADDRESS", "127.0.0.1"),
 		Port:              port,
 		ReadTimeout:       readTimeout,
@@ -81,7 +98,7 @@ func Load() (*Config, error) {
 		AWSRegion:         envString("AWS_REGION", "us-east-1"),
 		AWSEndpoint:       os.Getenv("AWS_ENDPOINT_URL"),
 		DeviceQueues:      queues,
-		ResultQueueURL:    os.Getenv("RESULT_QUEUE_URL"),
+		ResultQueueURL:    resultQueue,
 		ResultBatchSize:   batchSize,
 		ResultWaitSeconds: int32(waitSeconds),
 	}
@@ -105,6 +122,7 @@ func (c *Config) Validate() error {
 
 	names := make(map[string]struct{}, len(c.DeviceQueues))
 	urls := make(map[string]struct{}, len(c.DeviceQueues))
+	senders := make(map[string]struct{})
 	for index, queue := range c.DeviceQueues {
 		if queue.Name == "" {
 			return fmt.Errorf("DEVICE_QUEUES[%d].name is required", index)
@@ -118,8 +136,21 @@ func (c *Config) Validate() error {
 		if _, duplicated := urls[queue.URL]; duplicated {
 			return fmt.Errorf("DEVICE_QUEUES[%d].url %q is duplicated", index, queue.URL)
 		}
+		if queue.SenderID != "" {
+			if strings.ContainsAny(queue.SenderID, " \r\n\t:") {
+				return fmt.Errorf("DEVICE_QUEUES[%d].sender_id must be an IAM principal ID without a session name", index)
+			}
+			if _, duplicated := senders[queue.SenderID]; duplicated {
+				return fmt.Errorf("DEVICE_QUEUES[%d].sender_id is duplicated", index)
+			}
+			senders[queue.SenderID] = struct{}{}
+		}
 		names[queue.Name] = struct{}{}
 		urls[queue.URL] = struct{}{}
+	}
+
+	if len(senders) != 0 && len(senders) != len(c.DeviceQueues) {
+		return errors.New("DEVICE_QUEUES must specify sender_id on every queue when sender verification is enabled")
 	}
 
 	if c.ResultQueueURL != "" {
@@ -160,7 +191,10 @@ func parseDeviceQueues(raw string) ([]DeviceQueue, error) {
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&queues); err != nil {
-		return nil, fmt.Errorf("DEVICE_QUEUES must be a JSON array of {name,url,group}: %w", err)
+		return nil, fmt.Errorf("DEVICE_QUEUES must be a JSON array of {name,url,group,sender_id}: %w", err)
+	}
+	if decoder.Decode(new(any)) != io.EOF {
+		return nil, errors.New("unexpected data after DEVICE_QUEUES array")
 	}
 	return queues, nil
 }

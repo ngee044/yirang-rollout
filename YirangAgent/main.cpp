@@ -1,12 +1,16 @@
 #include "AgentService.h"
 #include "Configurations.h"
+#include "AgentStorage.h"
+#ifdef _WIN32
+#include "WindowsService.h"
+#include <algorithm>
+#endif
 
 #include "ArgumentParser.h"
 #include "Logger.h"
 #include "LogTypes.h"
-#include "PosixProcessSupervisor.h"
-#include "PosixSystemControl.h"
-#include "S3ArtifactStore.h"
+#include "NativeProcess.h"
+#include "PresignedDownload.h"
 #include "SqsMessageConsumer.h"
 #include "SqsMessagePublisher.h"
 
@@ -15,6 +19,7 @@
 #include <csignal>
 #include <cstdint>
 #include <format>
+#include <iostream>
 #include <memory>
 #include <thread>
 
@@ -54,6 +59,7 @@ namespace
 		options.endpoint = configurations.queue_endpoint();
 		options.allow_insecure_tls = configurations.allow_insecure_tls();
 		options.wait_time_seconds = configurations.poll_wait_seconds();
+		options.visibility_timeout_seconds = configurations.visibility_timeout_seconds();
 
 		return options;
 	}
@@ -62,6 +68,7 @@ namespace
 	{
 		Deploy::ServiceSpec spec;
 		spec.executable = configurations.service_executable();
+		spec.on_stage = log_stage;
 		spec.arguments = configurations.service_arguments();
 		spec.working_directory = configurations.service_working_directory();
 		spec.stop_timeout = std::chrono::seconds(configurations.stop_timeout_seconds());
@@ -97,10 +104,11 @@ namespace
 
 		Install::InstallOptions install_options;
 		install_options.service_root = configurations.service_root();
+		install_options.require_verified_download = true;
 		install_options.keep_previous_releases = configurations.keep_previous_releases();
 
 		auto installer = std::make_shared<Install::ReleaseInstaller>(install_options);
-		auto supervisor = std::make_shared<Process::PosixProcessSupervisor>();
+		auto supervisor = std::make_shared<Process::NativeProcessSupervisor>();
 
 		return std::make_shared<Deploy::DeploymentEngine>(installer, supervisor, make_service_spec(configurations), make_health_spec(configurations));
 	}
@@ -113,14 +121,25 @@ namespace
 		options.version_root = configurations.version_root();
 		options.service_root = configurations.service_root();
 		options.result_queue_url = configurations.result_queue_url();
+		options.queue_url = configurations.queue_url();
 
 		return options;
 	}
 }
 
-auto main(int32_t argc, char* argv[]) -> int32_t
+static auto run_agent(int32_t argc, char* argv[], bool as_service = false) -> int32_t
 {
 	auto configurations = std::make_shared<Configurations>(ArgumentParser(argc, argv));
+	if (as_service)
+	{
+		configurations->resolve_service_paths();
+	}
+	auto required = configurations->validate_required();
+	if (!required)
+	{
+		std::cerr << "configuration incomplete: " << required.error() << '\n';
+		return 1;
+	}
 
 	Logger::handle().file_mode(configurations->write_file_log());
 	Logger::handle().console_mode(configurations->write_console_log());
@@ -132,7 +151,8 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 
 	auto exit_code = 0;
 
-	auto required = configurations->validate_required();
+	AgentStorage storage;
+	required = storage.prepare(configurations->version_root(), configurations->service_root());
 	if (!required)
 	{
 		Logger::handle().write(LogTypes::Error, std::format("configuration incomplete: {}", required.error()));
@@ -143,7 +163,14 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 		std::signal(SIGINT, request_stop);
 		std::signal(SIGTERM, request_stop);
 
-		auto store = std::make_shared<Artifact::S3ArtifactStore>(make_store_options(*configurations));
+#ifdef _WIN32
+		using namespace std::chrono;
+		const auto transition = seconds(configurations->startup_timeout_seconds()) + seconds(configurations->stop_timeout_seconds())
+								+ milliseconds(configurations->health_interval_ms()) + milliseconds(configurations->health_timeout_ms());
+		service_progress(std::max(2 * transition, milliseconds(seconds(configurations->visibility_timeout_seconds()))) + seconds(30));
+#endif
+
+		auto store = std::make_shared<Artifact::PresignedDownload>(make_store_options(*configurations));
 
 		std::shared_ptr<Messaging::IMessagePublisher> publisher = std::make_shared<Messaging::SqsMessagePublisher>(make_queue_options(*configurations));
 
@@ -153,7 +180,7 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 			Logger::handle().write(LogTypes::Warning, "service_root or service.executable is not configured — apply_version and rollback_version will fail");
 		}
 
-		auto service = std::make_shared<AgentService>(make_agent_options(*configurations), store, publisher, engine, std::make_shared<Process::PosixSystemControl>());
+		auto service = std::make_shared<AgentService>(make_agent_options(*configurations), store, publisher, engine, std::make_shared<Process::NativeSystemControl>());
 
 		if (engine != nullptr)
 		{
@@ -172,12 +199,18 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 			}
 		}
 
+#ifdef _WIN32
+		service_progress();
+#endif
 		Messaging::SqsMessageConsumer consumer(make_queue_options(*configurations));
 
 		auto registered = consumer.handler(
 			[service](const std::string& body) -> std::expected<void, std::string>
 			{
 				auto handled = service->handle(body);
+#ifdef _WIN32
+				service_progress();
+#endif
 				if (!handled)
 				{
 					Logger::handle().write(LogTypes::Error, std::format("message handling failed: {}", handled.error()));
@@ -204,12 +237,24 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 				Logger::handle().write(LogTypes::Information, std::format("consuming '{}' as device '{}' (group '{}')", configurations->queue_url(),
 																		  configurations->device_id(), configurations->group()));
 
+#ifdef _WIN32
+				service_ready();
+#endif
+				auto next_check = std::chrono::steady_clock::now() + std::chrono::seconds(1);
 				while (!stopping.load())
 				{
+					if (configurations->watchdog_enabled() && std::chrono::steady_clock::now() >= next_check)
+					{
+						service->watchdog();
+						next_check = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+					}
 					std::this_thread::sleep_for(std::chrono::milliseconds(200));
 				}
 
 				Logger::handle().write(LogTypes::Information, "stop requested");
+#ifdef _WIN32
+				service_progress();
+#endif
 				consumer.stop();
 			}
 		}
@@ -223,4 +268,16 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 	Logger::destroy();
 
 	return exit_code;
+}
+
+auto main(int32_t argc, char* argv[]) -> int32_t
+{
+#ifdef _WIN32
+	if (argc > 1 && std::string_view(argv[1]) == "--service")
+	{
+		argv[1] = argv[0];
+		return run_windows_service([argc, argv]() { return run_agent(argc - 1, argv + 1, true); }, stopping);
+	}
+#endif
+	return run_agent(argc, argv);
 }

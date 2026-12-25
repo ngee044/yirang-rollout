@@ -17,6 +17,7 @@ namespace YirangAgent
 
 		auto validate_required(void) const -> std::expected<void, std::string>;
 
+		auto resolve_service_paths(void) -> void;
 		auto root_path(void) const -> std::string;
 		auto main_title(void) const -> std::string;
 
@@ -32,6 +33,7 @@ namespace YirangAgent
 		auto result_queue_url(void) const -> std::string;
 
 		auto poll_wait_seconds(void) const -> int;
+		auto visibility_timeout_seconds(void) const -> int;
 
 		auto version_root(void) const -> std::string;
 
@@ -53,6 +55,7 @@ namespace YirangAgent
 		auto service_working_directory(void) const -> std::string;
 		auto stop_timeout_seconds(void) const -> int;
 		auto startup_timeout_seconds(void) const -> int;
+		auto watchdog_enabled(void) const -> bool;
 
 		auto health_kind(void) const -> std::string;
 		auto health_host(void) const -> std::string;
@@ -71,6 +74,7 @@ namespace YirangAgent
 
 		std::string root_path_;
 		std::string config_path_;
+		std::expected<void, std::string> loaded_;
 		std::string main_title_;
 
 		int write_file_log_;
@@ -84,6 +88,7 @@ namespace YirangAgent
 		std::string queue_url_;
 		std::string result_queue_url_;
 		int poll_wait_seconds_;
+		int visibility_timeout_seconds_;
 
 		std::string version_root_;
 		std::string service_root_;
@@ -102,6 +107,7 @@ namespace YirangAgent
 		std::string service_working_directory_;
 		int stop_timeout_seconds_;
 		int startup_timeout_seconds_;
+		bool watchdog_enabled_;
 
 		std::string health_kind_;
 		std::string health_host_;

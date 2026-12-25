@@ -36,7 +36,7 @@ if "%DO_CLEAN%"=="1" (
 	if exist build rmdir /s /q build
 )
 
-cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="%TOOLCHAIN%" -DCMAKE_BUILD_TYPE=%BUILD_TYPE% -DBUILD_SHARED_LIBS=OFF
+cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="%TOOLCHAIN%" -DCMAKE_BUILD_TYPE=%BUILD_TYPE% -DBUILD_SHARED_LIBS=OFF -DVCPKG_TARGET_TRIPLET=x64-windows-static
 if errorlevel 1 exit /b 1
 
 cmake --build build --config %BUILD_TYPE% --parallel

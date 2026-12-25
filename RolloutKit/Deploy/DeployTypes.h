@@ -2,15 +2,14 @@
 
 #include <chrono>
 #include <cstdint>
-#include <expected>
+#include <functional>
+#include <string_view>
 #include <string>
 #include <vector>
 
 namespace Deploy
 {
 	inline constexpr auto kNoActiveRelease = "no active release to start";
-
-	auto validate_release_relative_path(const std::string& path, const std::string& label) -> std::expected<void, std::string>;
 
 	struct ServiceSpec
 	{
@@ -23,6 +22,7 @@ namespace Deploy
 		std::chrono::seconds stop_timeout{ 30 };
 
 		std::chrono::seconds startup_timeout{ 60 };
+		std::function<void(std::string_view, const std::string&)> on_stage = [](std::string_view, const std::string&) {};
 	};
 
 	struct RuntimeRecord

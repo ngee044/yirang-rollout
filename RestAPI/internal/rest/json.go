@@ -1,12 +1,14 @@
 package rest
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"mime"
 	"net/http"
+	"strings"
 
 	"github.com/hyunkyu/yirang-rollout/RestAPI/internal/apierr"
 )
@@ -33,7 +35,8 @@ func decodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
 
-	decoder := json.NewDecoder(r.Body)
+	var body bytes.Buffer
+	decoder := json.NewDecoder(io.TeeReader(r.Body, &body))
 	decoder.DisallowUnknownFields()
 
 	if err := decoder.Decode(&value); err != nil {
@@ -48,7 +51,32 @@ func decodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
 		return value, apierr.BadRequest("request body must contain exactly one JSON object")
 	}
 
-	return value, nil
+	return value, checkRequestFields(body.Bytes())
+}
+
+func checkRequestFields(body []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return apierr.BadRequest("request body must be a JSON object")
+	}
+	seen := make(map[string]bool)
+	var field json.RawMessage
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return apierr.BadRequest("invalid request field")
+		}
+		name := strings.ToUpper(key)
+		if seen[name] {
+			return apierr.BadRequest("duplicate request field %q", key)
+		}
+		seen[name] = true
+		if err := decoder.Decode(&field); err != nil {
+			return decodeError(err)
+		}
+	}
+	return nil
 }
 
 func requireJSONContentType(r *http.Request) error {

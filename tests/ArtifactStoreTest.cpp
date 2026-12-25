@@ -1,9 +1,14 @@
+#include "PresignedDownload.h"
 #include <gtest/gtest.h>
 
+#include "TemporaryDirectory.h"
+
 #include "ArtifactKey.h"
+#include "AwsConfiguration.h"
 #include "ReleaseManifest.h"
 #include "S3ArtifactStore.h"
 
+#include <aws/core/client/RetryStrategy.h>
 #include <aws/s3/S3ClientConfiguration.h>
 #include <aws/s3/S3EndpointProvider.h>
 
@@ -11,7 +16,6 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
-#include <random>
 
 using namespace Artifact;
 
@@ -76,41 +80,7 @@ namespace
 		return outcome.GetResult().GetURL().c_str();
 	}
 
-	class TemporaryTree
-	{
-	public:
-		TemporaryTree(void)
-		{
-			static int sequence = 0;
-			static const auto token = std::to_string(std::random_device{}());
-			root_ = std::filesystem::temp_directory_path() / ("yirang-artifact-test-" + token + "-" + std::to_string(++sequence));
-
-			std::error_code error;
-			std::filesystem::create_directories(root_, error);
-		}
-
-		~TemporaryTree(void)
-		{
-			std::error_code error;
-			std::filesystem::remove_all(root_, error);
-		}
-
-		auto write(const std::string& name, const std::string& contents) -> std::string
-		{
-			const auto path = root_ / name;
-
-			std::ofstream stream(path, std::ios::binary);
-			stream << contents;
-			stream.close();
-
-			return path.string();
-		}
-
-		auto path(const std::string& name) const -> std::string { return (root_ / name).string(); }
-
-	private:
-		std::filesystem::path root_;
-	};
+	using TemporaryTree = TestSupport::TemporaryDirectory;
 }
 
 TEST(ArtifactKeyTest, BuildsReleaseScopedKey)
@@ -286,4 +256,46 @@ TEST(ArtifactStoreTest, EndpointSchemeDecidesTransport)
 	EXPECT_TRUE(resolve_endpoint("https://account.r2.cloudflarestorage.com").starts_with("https://")) << resolve_endpoint("https://account.r2.cloudflarestorage.com");
 
 	EXPECT_TRUE(resolve_endpoint("storage.internal:9000").starts_with("https://")) << resolve_endpoint("storage.internal:9000");
+}
+
+TEST(ArtifactStoreTest, SharedAwsConfigurationLimitsTransientRetriesAndRequiresTlsOptIn)
+{
+	const auto secure = AwsRuntime::configuration("eu-central-1", "https://s3.test", false);
+	EXPECT_TRUE(secure.verifySSL);
+	EXPECT_EQ(secure.region, "eu-central-1");
+	EXPECT_EQ(secure.endpointOverride, "https://s3.test");
+	ASSERT_NE(secure.retryStrategy, nullptr);
+	EXPECT_STREQ(secure.retryStrategy->GetStrategyName(), "standard");
+	EXPECT_EQ(secure.retryStrategy->GetMaxAttempts(), 3);
+	EXPECT_FALSE(AwsRuntime::configuration("eu-central-1", "https://s3.test", true).verifySSL);
+}
+
+TEST(PresignedDownloadTest, RejectsExpiredUrlsWithoutExposingSecrets)
+{
+	Artifact::StoreOptions options;
+	options.bucket = "test-bucket";
+	Artifact::PresignedDownload store(options);
+	auto result = store.download("releases/v1/app",
+								 "https://test-bucket.s3.amazonaws.com/releases/v1/app?X-Amz-Date=20000101T000000Z&X-Amz-Expires=60&X-Amz-Signature=private", "");
+	ASSERT_FALSE(result.has_value());
+	EXPECT_TRUE(result.error().permanent);
+	EXPECT_TRUE(result.error().message.contains("expired"));
+	EXPECT_FALSE(result.error().message.contains("private"));
+}
+
+TEST(PresignedDownloadTest, RejectsUnsignedOrUnexpectedStoreBeforeTransfer)
+{
+	Artifact::StoreOptions options;
+	options.bucket = "test-bucket";
+	options.endpoint = "https://store.example";
+	Artifact::PresignedDownload store(options);
+	for (const auto* url :
+		 { "https://store.example/test-bucket/releases/v1/app", "http://store.example/test-bucket/releases/v1/app",
+		   "https://store.example:8443/test-bucket/releases/v1/app", "https://store.example/bad/releases/v1/app", "https://store.example/test-bucket/releases/v2/app",
+		   "https://other.example/test-bucket/releases/v1/app", "https://user@store.example/test-bucket/releases/v1/app" })
+	{
+		auto result = store.download("releases/v1/app", url, "");
+		ASSERT_FALSE(result.has_value());
+		EXPECT_TRUE(result.error().permanent);
+	}
 }

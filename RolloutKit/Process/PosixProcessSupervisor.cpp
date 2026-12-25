@@ -1,5 +1,7 @@
 #include "PosixProcessSupervisor.h"
 
+#include "PosixExec.h"
+
 #include "ProcessIdentity.h"
 
 #include <algorithm>
@@ -10,6 +12,8 @@
 #include <thread>
 
 #include <fcntl.h>
+#include <limits>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -26,7 +30,6 @@ namespace Process
 {
 	namespace
 	{
-		constexpr auto kExecFailedExitCode = 127;
 		constexpr auto kPollInterval = std::chrono::milliseconds(20);
 
 		auto process_group_exists(int64_t id) -> std::expected<bool, std::string>
@@ -47,7 +50,11 @@ namespace Process
 		auto signal_process_group(const ProcessHandle& handle, int signal) -> std::expected<void, std::string>
 		{
 			auto token = start_token(handle.id);
-			if (token && handle.start_token != 0 && token.value() != handle.start_token)
+			if (!token && (::kill(static_cast<pid_t>(handle.id), 0) == 0 || errno != ESRCH))
+			{
+				return std::unexpected(token.error());
+			}
+			if (token && (!handle.start_token || token.value() != handle.start_token))
 			{
 				return std::unexpected(std::format("process {} is not the recorded instance", handle.id));
 			}
@@ -91,7 +98,8 @@ namespace Process
 				const std::string name = (separator == std::string::npos) ? line : line.substr(0, separator);
 
 				const auto overridden = std::find_if(options.environment.begin(), options.environment.end(), [&name](const auto& pair) { return pair.first == name; });
-				if (overridden == options.environment.end())
+				if (overridden == options.environment.end()
+					&& std::find(options.unset_environment.begin(), options.unset_environment.end(), name) == options.unset_environment.end())
 				{
 					storage.push_back(line);
 				}
@@ -149,17 +157,17 @@ namespace Process
 		auto environment_pointers = build_environment(options, environment_storage);
 
 		int report[2] = { -1, -1 };
-		if (::pipe(report) != 0)
+		if (::socketpair(AF_UNIX, SOCK_STREAM, 0, report) != 0)
 		{
-			return std::unexpected(std::format("cannot create report pipe: {}", std::strerror(errno)));
+			return std::unexpected(std::format("cannot create process startup channel: {}", std::strerror(errno)));
 		}
 
-		if (::fcntl(report[1], F_SETFD, FD_CLOEXEC) != 0)
+		if (::fcntl(report[0], F_SETFD, FD_CLOEXEC) != 0 || ::fcntl(report[1], F_SETFD, FD_CLOEXEC) != 0)
 		{
 			::close(report[0]);
 			::close(report[1]);
 
-			return std::unexpected(std::format("cannot set FD_CLOEXEC on report pipe: {}", std::strerror(errno)));
+			return std::unexpected(std::format("cannot set FD_CLOEXEC on process startup channel: {}", std::strerror(errno)));
 		}
 
 		const std::string working_directory = options.working_directory;
@@ -178,53 +186,94 @@ namespace Process
 		{
 			::close(report[0]);
 
-			::setpgid(0, 0);
+			char proceed{};
+			ssize_t received;
+			do
+			{
+				received = ::read(report[1], &proceed, 1);
+			} while (received < 0 && errno == EINTR);
+			if (received != 1 || proceed != 1)
+			{
+				::_exit(127);
+			}
+
+			if (::setpgid(0, 0) != 0)
+			{
+				report_exec_failure(report[1]);
+			}
 
 			if (!working_directory.empty() && ::chdir(working_directory.c_str()) != 0)
 			{
-				const int reason = errno;
-				(void)::write(report[1], &reason, sizeof(reason));
-				::_exit(kExecFailedExitCode);
+				report_exec_failure(report[1]);
 			}
 
 			::execve(argument_pointers[0], argument_pointers.data(), environment_pointers.data());
 
-			const int reason = errno;
-			(void)::write(report[1], &reason, sizeof(reason));
-			::_exit(kExecFailedExitCode);
+			report_exec_failure(report[1]);
 		}
 
 		::close(report[1]);
 
-		::setpgid(child, child);
-
-		int child_errno = 0;
-		ssize_t received = 0;
-		while (true)
+		const auto cancel = [&](const std::string& reason) -> std::expected<ProcessHandle, std::string>
 		{
-			received = ::read(report[0], &child_errno, sizeof(child_errno));
-			if (received >= 0 || errno != EINTR)
+			::close(report[0]);
+			while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR)
+			{
+			}
+			return std::unexpected(reason);
+		};
+		auto token = start_token(child);
+		if (!token || !*token)
+		{
+			return cancel(token ? "empty process start token" : token.error());
+		}
+		ProcessHandle handle{ child, *token };
+		if (options.before_exec)
+		{
+			auto recorded = options.before_exec(handle);
+			if (!recorded)
+			{
+				return cancel(recorded.error());
+			}
+		}
+
+		const char proceed = 1;
+		ssize_t sent;
+		do
+		{
+			sent = ::send(report[0], &proceed, 1, MSG_NOSIGNAL);
+		} while (sent < 0 && errno == EINTR);
+		if (sent != 1)
+		{
+			return cancel(std::format("cannot release process startup: {}", std::strerror(errno)));
+		}
+		int child_errno = 0;
+		size_t received = 0;
+		while (received < sizeof(child_errno))
+		{
+			auto count = ::read(report[0], reinterpret_cast<char*>(&child_errno) + received, sizeof(child_errno) - received);
+			if (count == 0)
 			{
 				break;
 			}
+			if (count < 0)
+			{
+				if (errno == EINTR)
+				{
+					continue;
+				}
+				const auto reason = std::format("cannot read process startup status: {}", std::strerror(errno));
+				::kill(child, SIGKILL);
+				return cancel(reason);
+			}
+			received += static_cast<size_t>(count);
+		}
+		if (received != 0)
+		{
+			return cancel(
+				std::format("cannot start '{}': {}", options.executable_path, received == sizeof(child_errno) ? std::strerror(child_errno) : "invalid startup report"));
 		}
 		::close(report[0]);
-
-		if (received == sizeof(child_errno))
-		{
-			int discarded = 0;
-			::waitpid(child, &discarded, 0);
-
-			return std::unexpected(std::format("cannot start '{}': {}", options.executable_path, std::strerror(child_errno)));
-		}
-
-		ProcessHandle handle{ static_cast<int64_t>(child) };
-
-		auto token = start_token(handle.id);
-		if (token)
-		{
-			handle.start_token = token.value();
-		}
 
 		{
 			std::scoped_lock<std::mutex> guard(mutex_);
@@ -237,7 +286,7 @@ namespace Process
 
 	auto PosixProcessSupervisor::adopt(const ProcessHandle& handle) -> std::expected<ProcessHandle, std::string>
 	{
-		if (handle.id <= 1)
+		if (handle.id <= 1 || handle.id > std::numeric_limits<pid_t>::max())
 		{
 			return std::unexpected("invalid process handle");
 		}
@@ -248,19 +297,30 @@ namespace Process
 		}
 
 		auto token = start_token(handle.id);
+		if (token && *token != handle.start_token)
+		{
+			return std::unexpected(kRecordedProcessGone);
+		}
+		if (::kill(static_cast<pid_t>(handle.id), 0) != 0)
+		{
+			if (errno == ESRCH)
+			{
+				auto group = process_group_exists(handle.id);
+				if (!group)
+				{
+					return std::unexpected(group.error());
+				}
+				if (*group)
+				{
+					return std::unexpected("the recorded process group still has descendants");
+				}
+				return std::unexpected(kRecordedProcessGone);
+			}
+			return std::unexpected(std::format("cannot verify process {}: {}", handle.id, std::strerror(errno)));
+		}
 		if (!token)
 		{
 			return std::unexpected(token.error());
-		}
-
-		if (token.value() != handle.start_token)
-		{
-			return std::unexpected(std::format("process {} is not the recorded instance", handle.id));
-		}
-
-		if (::kill(static_cast<pid_t>(handle.id), 0) != 0 && errno != EPERM)
-		{
-			return std::unexpected(std::format("cannot signal process {}: {}", handle.id, std::strerror(errno)));
 		}
 
 		std::scoped_lock<std::mutex> guard(mutex_);

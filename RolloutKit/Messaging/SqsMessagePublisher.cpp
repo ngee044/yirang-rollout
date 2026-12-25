@@ -2,8 +2,7 @@
 
 #include "AWSSQSPublisher.h"
 
-#include <aws/core/Aws.h>
-#include <aws/core/client/ClientConfiguration.h>
+#include "AwsConfiguration.h"
 
 #include <format>
 
@@ -11,52 +10,14 @@ using namespace AWSService;
 
 namespace Messaging
 {
-	namespace
+	SqsMessagePublisher::SqsMessagePublisher(const QueueOptions& options) : publisher_(nullptr)
 	{
-		class AwsRuntime
+
+		const auto configuration = AwsRuntime::configuration(options.region, options.endpoint, options.allow_insecure_tls);
+
+		if (!options.access_key.empty())
 		{
-		public:
-			AwsRuntime(void) { Aws::InitAPI(options_); }
-			~AwsRuntime(void) { Aws::ShutdownAPI(options_); }
-
-		private:
-			Aws::SDKOptions options_;
-		};
-
-		auto ensure_runtime(void) -> void
-		{
-			static AwsRuntime runtime;
-			(void)runtime;
-		}
-
-		auto make_configuration(const QueueOptions& options) -> Aws::Client::ClientConfiguration
-		{
-			Aws::Client::ClientConfiguration configuration;
-			configuration.region = options.region.c_str();
-
-			if (!options.endpoint.empty())
-			{
-				configuration.endpointOverride = options.endpoint.c_str();
-			}
-
-			if (options.allow_insecure_tls)
-			{
-				configuration.verifySSL = false;
-			}
-
-			return configuration;
-		}
-	}
-
-	SqsMessagePublisher::SqsMessagePublisher(const QueueOptions& options) : options_(options), publisher_(nullptr)
-	{
-		ensure_runtime();
-
-		const auto configuration = make_configuration(options_);
-
-		if (!options_.access_key.empty())
-		{
-			publisher_ = std::make_unique<AWSSQSPublisher>(options_.access_key, options_.secret_key, configuration);
+			publisher_ = std::make_unique<AWSSQSPublisher>(options.access_key, options.secret_key, configuration);
 		}
 		else
 		{
@@ -65,8 +26,6 @@ namespace Messaging
 	}
 
 	SqsMessagePublisher::~SqsMessagePublisher(void) = default;
-
-	auto SqsMessagePublisher::options(void) const -> QueueOptions { return options_; }
 
 	auto SqsMessagePublisher::send(const std::string& queue_url, const std::string& body) -> std::expected<void, std::string>
 	{

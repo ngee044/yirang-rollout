@@ -157,3 +157,51 @@ func TestValidateRejectsResultQueueThatIsAlsoADeviceQueue(t *testing.T) {
 		t.Errorf("error should name RESULT_QUEUE_URL, got %v", err)
 	}
 }
+
+func TestDefaultResultHistoryIsIsolatedByQueueAndEndpoint(t *testing.T) {
+	t.Setenv("RESULT_HISTORY_PATH", "")
+	t.Setenv("DEVICE_QUEUES", oneQueue)
+	var paths []string
+	for _, key := range []struct{ queue, endpoint string }{
+		{"https://sqs.test/a", ""}, {"https://sqs.test/b", ""}, {"https://sqs.test/a", "http://127.0.0.1:9324"},
+	} {
+		t.Setenv("RESULT_QUEUE_URL", key.queue)
+		t.Setenv("AWS_ENDPOINT_URL", key.endpoint)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range paths {
+			if path == cfg.ResultHistoryPath {
+				t.Fatalf("different queue sources share %q", path)
+			}
+		}
+		paths = append(paths, cfg.ResultHistoryPath)
+	}
+	t.Setenv("RESULT_HISTORY_PATH", "explicit.json")
+	cfg, err := Load()
+	if err != nil || cfg.ResultHistoryPath != "explicit.json" {
+		t.Fatalf("explicit history path: %v, %v", cfg, err)
+	}
+}
+
+func TestLoadRequiresUniqueSenderIDOnEveryDeviceWhenEnabled(t *testing.T) {
+	const valid = `[{"name":"one","url":"u1","sender_id":"ID1"},{"name":"two","url":"u2","sender_id":"ID2"}]`
+	t.Setenv("DEVICE_QUEUES", valid)
+	cfg, err := Load()
+	if err != nil || cfg.DeviceQueues[1].SenderID != "ID2" {
+		t.Fatalf("valid sender IDs: %v", err)
+	}
+	for _, raw := range []string{
+		strings.Replace(valid, "ID2", "ID1", 1),
+		strings.Replace(valid, "ID2", "ID2:session", 1),
+		strings.Replace(valid, "ID2", " ", 1),
+		strings.Replace(valid, `,"sender_id":"ID1"`, "", 1),
+		valid + "[]",
+	} {
+		t.Setenv("DEVICE_QUEUES", raw)
+		if _, err := Load(); err == nil {
+			t.Errorf("accepted invalid queue configuration %s", raw)
+		}
+	}
+}

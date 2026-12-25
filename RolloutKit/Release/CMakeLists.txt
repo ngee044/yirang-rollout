@@ -16,4 +16,4 @@ target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 find_package(OpenSSL REQUIRED)
 find_package(Boost REQUIRED COMPONENTS json)
 
-target_link_libraries(${LIBRARY_NAME} PUBLIC OpenSSL::Crypto Boost::json)
+target_link_libraries(${LIBRARY_NAME} PUBLIC Storage OpenSSL::Crypto Boost::json)

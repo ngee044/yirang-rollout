@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+getent group yirang-agent >/dev/null || groupadd --system yirang-agent
+getent passwd yirang-agent >/dev/null || useradd --system --gid yirang-agent --home-dir /var/lib/yirang-agent --no-create-home --shell /usr/sbin/nologin yirang-agent
+[ "$(id -u yirang-agent)" != 0 ]
+for directory in /etc/yirang-agent /var/lib/yirang-agent /var/log/yirang-agent; do
+    [ ! -L "$directory" ]
+done
+install -d -m 0750 -o root -g yirang-agent /etc/yirang-agent
+install -d -m 0750 -o yirang-agent -g yirang-agent /var/lib/yirang-agent /var/log/yirang-agent
+
+config=/etc/yirang-agent/agent.json
+[ ! -L "$config" ]
+if [ ! -e "$config" ]; then
+    install -m 0640 -o root -g yirang-agent /usr/share/yirang-agent/agent.json "$config"
+else
+    [ -f "$config" ]
+    chown root:yirang-agent "$config"
+    chmod 0640 "$config"
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl try-restart yirang-agent.service
+fi

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Yirang Agent" Language="1033" Version="$(var.AgentVersion)" Manufacturer="ngee044" UpgradeCode="{47D987BB-D671-4E73-AE38-8CBD6F055B29}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"/>
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Yirang Agent is already installed."/>
+    <Media Id="1" Cabinet="agent.cab" EmbedCab="yes"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="AgentBin" Name="Yirang Agent">
+          <Component Id="AgentService" Guid="{C1ED28A7-1172-4FF7-A2DE-6238D0D60A3B}" Win64="yes">
+            <File Id="AgentExecutable" Name="yirang-agent.exe" Source="yirang-agent.exe" KeyPath="yes"/>
+            <ServiceInstall Id="InstallAgent" Name="YirangAgent" DisplayName="Yirang Agent" Description="Yirang Rollout kiosk deployment agent"
+              Account="NT AUTHORITY\LocalService" Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes"
+              Arguments="--service --config_path &quot;[AgentConfig]agent.json&quot;"/>
+            <ServiceControl Id="ControlAgent" Name="YirangAgent" Stop="both" Remove="uninstall" Wait="yes"/>
+          </Component>
+          <Component Id="AgentLicense" Guid="{17CFA64C-8F17-43B3-B914-836FEC12836D}" Win64="yes">
+            <File Id="LicenseFile" Name="LICENSE" Source="LICENSE.txt" KeyPath="yes"/>
+            <File Id="ThirdPartyNotices" Name="THIRD-PARTY-NOTICES.txt" Source="THIRD-PARTY-NOTICES.txt"/>
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="CommonAppDataFolder">
+        <Directory Id="AgentConfig" Name="YirangRollout">
+          <Component Id="AgentSettings" Guid="{8C837AC3-452A-40AB-8130-327F16DF672C}" Win64="yes">
+            <CreateFolder/>
+            <File Id="AgentConfiguration" Name="agent.json" Source="agent.json" KeyPath="yes"/>
+          </Component>
+          <Directory Id="AgentData" Name="data">
+            <Component Id="AgentStorage" Guid="{12B26CF6-4203-4EE5-8EAC-C88B9D94AF8F}" Win64="yes">
+              <CreateFolder/>
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Title="Yirang Agent" Level="1">
+      <ComponentRef Id="AgentService"/>
+      <ComponentRef Id="AgentLicense"/>
+      <ComponentRef Id="AgentSettings"/>
+      <ComponentRef Id="AgentStorage"/>
+    </Feature>
+  </Product>
+</Wix>

@@ -2,8 +2,7 @@
 
 #include "AWSSQSConsumer.h"
 
-#include <aws/core/Aws.h>
-#include <aws/core/client/ClientConfiguration.h>
+#include "AwsConfiguration.h"
 
 using namespace AWSService;
 
@@ -11,40 +10,6 @@ namespace Messaging
 {
 	namespace
 	{
-		class AwsRuntime
-		{
-		public:
-			AwsRuntime(void) { Aws::InitAPI(options_); }
-			~AwsRuntime(void) { Aws::ShutdownAPI(options_); }
-
-		private:
-			Aws::SDKOptions options_;
-		};
-
-		auto ensure_runtime(void) -> void
-		{
-			static AwsRuntime runtime;
-			(void)runtime;
-		}
-
-		auto make_configuration(const QueueOptions& options) -> Aws::Client::ClientConfiguration
-		{
-			Aws::Client::ClientConfiguration configuration;
-			configuration.region = options.region.c_str();
-
-			if (!options.endpoint.empty())
-			{
-				configuration.endpointOverride = options.endpoint.c_str();
-			}
-
-			if (options.allow_insecure_tls)
-			{
-				configuration.verifySSL = false;
-			}
-
-			return configuration;
-		}
-
 		auto make_consumer_config(const QueueOptions& options) -> AWSSQSConsumerConfig
 		{
 			AWSSQSConsumerConfig config;
@@ -58,9 +23,8 @@ namespace Messaging
 
 	SqsMessageConsumer::SqsMessageConsumer(const QueueOptions& options) : options_(options), consumer_(nullptr), handler_registered_(false)
 	{
-		ensure_runtime();
 
-		const auto configuration = make_configuration(options_);
+		const auto configuration = AwsRuntime::configuration(options_.region, options_.endpoint, options_.allow_insecure_tls);
 		const auto consume_config = make_consumer_config(options_);
 
 		if (!options_.access_key.empty())

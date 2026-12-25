@@ -1,12 +1,14 @@
 #include <gtest/gtest.h>
 
+#include "TemporaryDirectory.h"
+#include "Logger.h"
+
 #include "Configurations.h"
 
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
-#include <random>
 
 using namespace YirangAgent;
 using namespace Utilities;
@@ -40,18 +42,9 @@ namespace
 	public:
 		explicit TemporaryConfig(const std::string& contents)
 		{
-			static int sequence = 0;
-			static const auto token = std::to_string(std::random_device{}());
-			path_ = (std::filesystem::temp_directory_path() / std::string("yirang-agent-test-" + token + "-" + std::to_string(++sequence) + ".json")).string();
-
+			path_ = directory_.path("configuration.json");
 			std::ofstream stream(path_, std::ios::binary);
 			stream << contents;
-		}
-
-		~TemporaryConfig()
-		{
-			std::error_code error;
-			std::filesystem::remove(path_, error);
 		}
 
 		ArgumentFixture arguments(void) const { return ArgumentFixture({ "--config_path", path_ }); }
@@ -59,6 +52,7 @@ namespace
 		auto path(void) const -> std::string { return path_; }
 
 	private:
+		TestSupport::TemporaryDirectory directory_;
 		std::string path_;
 	};
 
@@ -267,7 +261,7 @@ TEST(ConfigurationsTest, NestedServiceAndHealthSectionsAreLoaded)
 			"arguments": ["--flag", "value"],
 			"working_directory": "/tmp/wd",
 			"stop_timeout_seconds": 7,
-			"startup_timeout_seconds": 11
+			"startup_timeout_seconds": 11, "watchdog_enabled": true
 		},
 		"health": {
 			"kind": "http",
@@ -291,6 +285,7 @@ TEST(ConfigurationsTest, NestedServiceAndHealthSectionsAreLoaded)
 	EXPECT_EQ(configurations.service_working_directory(), "/tmp/wd");
 	EXPECT_EQ(configurations.stop_timeout_seconds(), 7);
 	EXPECT_EQ(configurations.startup_timeout_seconds(), 11);
+	EXPECT_TRUE(configurations.watchdog_enabled());
 
 	EXPECT_EQ(configurations.health_kind(), "http");
 	EXPECT_EQ(configurations.health_host(), "10.0.0.1");
@@ -423,4 +418,101 @@ TEST(ConfigurationsTest, ValidateRequiredRejectsAResultQueueThatIsTheCommandQueu
 
 	ASSERT_FALSE(result.has_value());
 	EXPECT_NE(result.error().find("result_queue_url"), std::string::npos) << result.error();
+}
+
+TEST(ConfigurationsTest, RejectsServiceReachedThroughACacheLink)
+{
+	const TemporaryConfig config("{}");
+	const auto root = std::filesystem::path(config.path() + ".paths");
+	const auto versions = root / "versions";
+	const auto service = root / "service";
+	std::filesystem::create_directories(versions);
+	std::filesystem::create_directories(service);
+	if (!TestSupport::create_test_link(service, versions / "live"))
+	{
+		GTEST_SKIP() << "this filesystem or account cannot create symbolic links";
+	}
+	ArgumentFixture arguments({ "--config_path", config.path(), "--device_id", "pc-001", "--queue_url", "https://sqs.example/q", "--s3_bucket", "bucket",
+								"--version_root", versions.string(), "--service_root", (versions / "live").string() });
+	const Configurations configurations(arguments.parser());
+	EXPECT_FALSE(configurations.validate_required().has_value());
+	std::filesystem::remove_all(root);
+}
+
+TEST(ConfigurationsTest, RejectsFilesystemRootAsCacheEvenWithoutAService)
+{
+	ArgumentFixture arguments({ "--config_path", absent_config_path(), "--device_id", "pc-001", "--queue_url", "https://sqs.example/q", "--s3_bucket", "bucket",
+								"--version_root", std::filesystem::current_path().root_path().string() });
+	const Configurations configurations(arguments.parser());
+	EXPECT_FALSE(configurations.validate_required().has_value());
+}
+
+TEST(ConfigurationsTest, WatchdogRequiresExplicitOptIn)
+{
+	TemporaryConfig config("{}");
+	Configurations options(config.arguments().parser());
+	EXPECT_FALSE(options.watchdog_enabled());
+}
+
+TEST(ConfigurationsTest, VisibilityTimeoutDefaultsAndBounds)
+{
+	for (const auto value : { 0, 8, 300, 43200, 43201 })
+	{
+		TemporaryConfig config("{\"visibility_timeout_seconds\":" + std::to_string(value) + "}");
+		Configurations options(config.arguments().parser());
+		EXPECT_EQ(options.visibility_timeout_seconds(), (value > 0 && value <= 43200) ? value : 300);
+	}
+}
+
+TEST(LoggingTest, RetentionUsesFileClockAndOnlyMatchingApplicationLogs)
+{
+	TestSupport::TemporaryDirectory tree;
+	tree.write("test_2001-01-01.log", "recent");
+	const auto expired = tree.write("test_2002-02-02.log", "old");
+	const auto other = tree.write("other_2002-02-02.log", "foreign");
+	const auto unrelated = tree.write("test_notes.log", "notes");
+	for (const auto& name : { expired, other, unrelated })
+	{
+		std::filesystem::last_write_time(name, std::filesystem::file_time_type::clock::now() - std::chrono::days(10));
+	}
+	auto& logger = Utilities::Logger::handle();
+	auto original = logger.log_root();
+	auto console = logger.console_mode();
+	logger.log_root(tree.path() + "/");
+	logger.console_mode(Utilities::LogTypes::None);
+	logger.start("test");
+	logger.stop();
+	logger.log_root(original);
+	logger.console_mode(console);
+	EXPECT_EQ(tree.read("test_2001-01-01.log"), "recent");
+	EXPECT_FALSE(std::filesystem::exists(expired));
+	EXPECT_EQ(tree.read("other_2002-02-02.log"), "foreign");
+	EXPECT_EQ(tree.read("test_notes.log"), "notes");
+}
+
+TEST(ConfigurationsTest, RejectsTruncatedOrMistypedConfigurationBeforeStorageAccess)
+{
+	for (const auto* invalid :
+		 { R"("version_root":"cache\u0000/partial")", R"("service":{"executable":"bin/app\u0000-other"})", R"("service":{"arguments":["a",null]})",
+		   R"("health":{"kind":false})", R"("group":null)", R"("poll_wait_seconds":4294967296)", R"("service":[])", R"("allow_insecure_tls":"false")" })
+	{
+		const TemporaryConfig config(std::string(R"({"device_id":"one","queue_url":"q","s3_bucket":"b",)") + invalid + "}");
+		auto arguments = config.arguments();
+		const Configurations settings(arguments.parser());
+		EXPECT_FALSE(settings.validate_required().has_value()) << invalid;
+	}
+}
+
+TEST(ConfigurationsTest, ServiceUsesItsConfigurationDirectoryForRelativeDataAndLogPaths)
+{
+	const TemporaryConfig config(
+		R"({"device_id":"one","queue_url":"q","s3_bucket":"b","version_root":"data/versions","service_root":"data/service","log_root_path":"data/logs/"})");
+	auto arguments = config.arguments();
+	Configurations settings(arguments.parser());
+	settings.resolve_service_paths();
+	ASSERT_TRUE(settings.validate_required().has_value());
+	const auto data = std::filesystem::path(config.path()).parent_path() / "data";
+	EXPECT_EQ(std::filesystem::path(settings.version_root()), data / "versions");
+	EXPECT_EQ(std::filesystem::path(settings.service_root()), data / "service");
+	EXPECT_EQ(std::filesystem::path(settings.log_root_path()).parent_path(), data / "logs");
 }

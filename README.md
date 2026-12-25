@@ -1,464 +1,263 @@
 # yirang-rollout
 
-> **S3와 메시지 큐만으로 도는 경량 배포 도구.**
+개발자 PC에서 키오스크에 파일을 배포하고 서비스를 교체합니다. **`deploy`로 파일을 내려받게 한 뒤 `apply_version`으로 적용 시점을 지정합니다.** 새 서비스가 시작되지 않거나 준비 확인에 실패하면 Agent가 직전 정상 릴리스를 복구하고 다시 확인합니다. 최초 설치처럼 복구할 버전이 없는 경우에는 실패를 보고합니다.
 
-`yirang-rollout`은 개발자가 CLI로 로컬 파일 묶음을 S3에 올리면 로컬 REST API 서버가 대상 PC들의 SQS 큐에 다운로드 명령을 발행하고, 별도 적용 명령으로 각 PC의 Agent가 **프로세스를 중단하고 새 버전으로 교체한 뒤 재시작**하게 하는 도구입니다.
-
-**중앙 운영 서버가 없습니다.** Control Plane도, gRPC 제어 채널도, 데이터베이스도 두지 않습니다. REST API 서버는 개발자 본인 머신에서 도는 로컬 인터페이스이고, 필요한 외부 인프라는 S3(또는 MinIO)와 SQS 뿐입니다.
-
-배포가 실패하면 **활성 포인터를 되돌려 이전 버전으로 복구**합니다.
-
-## 동작
-
-```mermaid
-flowchart LR
-    subgraph dev["개발자 PC"]
-        CLI["yirang CLI"]
-        API["RestAPI (Go)<br/>127.0.0.1:8080"]
-    end
-
-    subgraph cloud["클라우드"]
-        S3[("S3 / MinIO")]
-        CQ[["명령 큐 (SQS · PC별)"]]
-        RQ[["결과 큐 (SQS)"]]
-    end
-
-    subgraph target["타겟 PC (N대)"]
-        AGENT["yirang-agent (상주)"]
-    end
-
-    CLI -- "① 아티팩트·매니페스트 업로드" --> S3
-    CLI -- "② 배포 요청 (REST)" --> API
-    API -- "③ 대상 큐 결정 · 명령 fanout" --> CQ
-    AGENT -- "④ 폴링 · 소비" --> CQ
-    AGENT -- "⑤ 다운로드 · SHA-256 검증" --> S3
-    AGENT -- "⑥ 결과 보고" --> RQ
-    API -- "⑦ 결과 수집 (폴링)" --> RQ
-```
-
-**발행 주체는 REST API 서버**입니다. CLI는 어느 큐로 나가는지 알지 못하므로, 대상 PC가 늘어도 개발자 PC의 설정은 그대로입니다.
-
-**파일은 API 서버를 거치지 않습니다.** CLI가 S3에 직접 올리고 Agent가 S3에서 직접 내려받으므로, API 서버는 릴리스 크기에 영향을 받지 않습니다.
-
-화살표는 **연결을 여는 방향**입니다. 타겟 PC에서는 나가는 화살표만 있습니다 — Agent가 큐를 폴링하고 S3에서 내려받을 뿐, 인바운드 연결을 받지 않습니다.
-
-### 배포 시퀀스
+| 실행 단위 | 책임 | 필요한 권한 |
+|---|---|---|
+| [`yirang`](DeployCLI) · C++23 | 파일과 SHA-256 목록 게시, 임시 다운로드 URL 발급, REST 호출 | 배포 버킷의 릴리스와 매니페스트 읽기·쓰기 |
+| [`RestAPI`](RestAPI/README.md) · Go | 기기·그룹 선택, 명령 발행, 결과 수집·보관 | 기기 큐 발행, 결과 큐 수신·삭제 |
+| [`yirang-agent`](YirangAgent) · C++23 | 자기 큐 소비, 다운로드·설치·준비 확인·복구, 처리 결과 발행 | 자기 큐 수신·삭제, 결과 큐 발행 |
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    actor Dev as 개발자
-    participant CLI as yirang CLI
-    participant API as RestAPI<br/>(127.0.0.1:8080)
-    participant S3 as S3
-    participant CQ as 명령 큐<br/>(SQS · PC별)
-    participant Agent as yirang-agent
-    participant RQ as 결과 큐<br/>(SQS)
-
-    Dev->>CLI: 배포 실행
-    CLI->>S3: 파일 묶음 · 매니페스트 업로드
-    CLI->>API: POST /api/v1/deployments
-    API->>API: 대상 큐 결정 (DEVICE_QUEUES · group 매칭)
-    API->>CQ: 명령 fanout — {command, payload, target_group, reply_queue_url}
-    API-->>CLI: 발행 결과 (targeted · published)
-
-    Agent->>CQ: 폴링 (long poll)
-    CQ-->>Agent: 명령 봉투
-    Agent->>Agent: command → 핸들러 맵 라우팅
-    Agent->>S3: 릴리스 다운로드
-    Agent->>Agent: 파일별 SHA-256 검증
-
-    alt 검증 통과
-        Agent->>Agent: 프로세스 중단 → 버전 전개 · current 포인터 교체 → 재시작
-    else 검증 실패 · 배포 실패
-        Agent->>Agent: 설치 중단 또는 활성 포인터 롤백
-    end
-
-    Agent->>RQ: 결과 보고
-    CLI->>API: GET /api/v1/results
-    API->>RQ: 폴링 · 수신
-    API-->>CLI: 결과 응답
+    participant C as CLI
+    participant S as S3
+    participant A as 로컬 REST API
+    participant Q as 기기별 SQS
+    participant D as 기기 Agent
+    participant R as 결과 SQS
+    C->>S: 파일과 매니페스트 게시
+    C->>A: deploy · 릴리스 ID와 서명 URL
+    A->>Q: download_version
+    Q-->>D: 명령 수신
+    D->>S: 서명 URL로 파일 읽기
+    D->>R: 다운로드 검증 결과
+    C->>A: results
+    A->>R: 수신 후 로컬 저장, 수신 확인
+    A-->>C: 기기별 처리 결과
+    C->>A: apply_version
+    A->>Q: 적용 명령
+    Q-->>D: 명령 수신
+    D->>D: 설치 검증, 교체, 준비 확인, 필요 시 복구
+    D->>R: 적용 결과
 ```
 
-## 핵심 원칙
+> **운영 전제**  REST API에는 인증이 없습니다. 신뢰하는 개인 개발자 PC에서 `127.0.0.1`로만 사용하십시오. 같은 호스트에서 접근할 수 있는 다른 사용자와 프로세스도 명령을 발행할 수 있습니다. CLI의 `api_token`은 이 서버의 접근을 통제하지 않습니다. 외부 공개와 공용 호스트 사용에는 별도의 인증·권한 설계가 필요합니다.
 
-- **인바운드 연결 불필요** — Agent가 SQS를 폴링하고 S3에 아웃바운드로 접근합니다. NAT·방화벽 뒤에서 동작합니다.
-- **검증 전에 실행하지 않음** — SHA-256이 매니페스트와 다르면 설치하지 않고 중단합니다.
-- **제자리 덮어쓰기 금지** — 버전 디렉터리에 풀고 `current` 포인터만 교체합니다. 롤백이 포인터 되돌리기로 끝나고, Windows 파일 잠금 문제도 피합니다.
-- **멱등** — 같은 `release_id` 명령을 다시 받아도 결과가 같습니다.
-- **API 서버는 로컬 전용** — 인증이 없으며, 그 전제가 성립하도록 기본 루프백 바인딩을 강제합니다(아래 참조).
+## 빠른 검증
 
-> **타겟 PC의 S3 자격증명**: 현재 Agent는 SDK 기본 자격증명 공급자로 S3를 직접 읽습니다. pre-signed URL 발급(`presign`)은 `RolloutKit/Artifact/` 경계에 구현되어 있으나 배포 경로에 연결되어 있지 않습니다. "타겟 PC에 비밀값을 두지 않는다"는 목표이지 현재 상태가 아닙니다.
-
-## 보안 모델
-
-REST API 서버에는 **인증이 없습니다.** 의도된 선택입니다.
-
-배포하는 개발자는 어차피 자기 머신에 AWS 자격증명을 두고 있어야 합니다(S3 업로드·SQS 발행 모두 그 자격증명으로 나갑니다). API 서버는 그 자격증명을 감싸는 껍데기이지 보호 장벽이 아닙니다. `127.0.0.1:8080`에 닿을 수 있는 사람은 이미 `~/.aws/credentials`도 읽을 수 있으므로, 앞에 토큰을 세워도 실질적으로 막는 것이 없습니다.
-
-이 전제가 실제로 성립하도록 두 가지를 강제합니다.
-
-| 강제 | 내용 |
-|------|------|
-| 기본 루프백 바인딩 | `BIND_ADDRESS` 기본값이 `127.0.0.1`입니다. 루프백이 아니면 기동 시 경고를 남깁니다 |
-| `Content-Type: application/json` 필수 | 개발자가 방문한 악성 페이지의 cross-origin 폼 POST를 브라우저 preflight 단계에서 차단합니다 |
-
-**전제가 깨지는 경우** — `BIND_ADDRESS=0.0.0.0`으로 띄우거나, Docker에서 `-p 8080:8080`(모든 인터페이스에 게시)을 쓰거나, 팀 공유 서버에 올리는 경우입니다. 그때는 같은 네트워크의 누구나 플릿 전체에 `clean_old_version`을 쏠 수 있으므로 인증 구현이 선행되어야 합니다. Docker에서는 `-p 127.0.0.1:8080:8080`을 쓰십시오.
-
-상세는 [`RestAPI/README.md`](RestAPI/README.md)를 참조합니다.
-
-## 설치 레이아웃
-
-```text
-<version_root>/                     다운로드 캐시 — download_version 만 채웁니다
-├── rel_20260808_1/
-└── rel_20260808_2/
-
-<service_root>/                     실제 서비스 경로 — apply_version 만 건드립니다
-├── releases/
-│   ├── rel_20260808_1/             이전 릴리스 (롤백 대상)
-│   └── rel_20260808_2/             활성 릴리스
-├── state.json                      {active, previous, updated_at} ← 진실 원천
-└── current ─────────────────────▶  releases/rel_20260808_2 (편의용 심링크)
-```
-
-**활성 릴리스의 진실 원천은 `state.json`입니다.** 두 값을 각각 파일로 두면 두 번 rename 하는 사이에 불일치 창이 생기므로 하나로 묶어 임시 파일 + rename 으로 한 번에 교체합니다. `current` 심링크는 사람이 탐색기에서 찾기 위한 편의물이며, Windows 에서 권한이 없어 만들지 못해도 배포는 그대로 동작합니다.
-
-설치는 **staging + rename**입니다. 캐시와 서비스 경로가 다른 드라이브일 수 있어 복사가 필요하고, 복사 중 실패한 디렉터리가 `releases/` 에 남지 않아야 하기 때문입니다.
-
-`service_root`가 `version_root`와 같거나 그 하위인 구성, 캐시와 설치 경로(`service_root/releases`)가 겹치는 구성은 `clean_old_version`이 가동 중인 앱을 지우므로 설정 검증과 정리 실행 직전에 거부합니다. 심링크를 해석한 실제 경로를 비교합니다.
-
-## 설정
-
-설정은 세 벌이며 서로 겹치지 않습니다.
-
-**CLI (`DeployCLI/yirang_deploy_configurations.json`)** — REST 주소와 출력 형식만 다룹니다.
-
-```json
-{
-  "control_plane_url": "http://127.0.0.1:8080",
-  "api_token": "",
-  "request_timeout_seconds": 30,
-  "output_format": "table",
-
-  "upload_file_list": ["C:/build/Release/app.exe", "C:/build/Release/config.json"],
-  "target_group": "kiosk",
-  "s3_bucket": "yirang-releases",
-  "s3_region": "ap-northeast-2",
-  "s3_endpoint": "",
-  "allow_insecure_tls": false
-}
-```
-
-`s3_endpoint`에 스킴을 생략하면 **HTTPS**로 붙습니다. 평문으로 붙어야 하는 로컬 저장소는 `http://`를 명시하십시오. `allow_insecure_tls`는 인증서 검증을 끄는 opt-in이며(기본 `false`) 신뢰된 사설망 전용입니다.
-
-`install_path`는 파일명으로 정해집니다. 서로 다른 디렉터리의 같은 파일명은 설치 시 서로를 덮어쓰므로 매니페스트 생성 단계에서 거부합니다.
-
-**REST API (환경변수)** — 대상 큐 목록을 소유합니다.
-
-```bash
-DEVICE_QUEUES='[{"name":"kiosk-seoul","url":"https://sqs.…/pc-001","group":"kiosk"}]'
-RESULT_QUEUE_URL=https://sqs.…/yirang-results
-AWS_REGION=ap-northeast-2
-```
-
-**Agent (`YirangAgent/yirang_agent_configurations.json`)** — 자기 큐와 로컬 경로만 다룹니다.
-
-```json
-{
-  "device_id": "kiosk-seoul-001",
-  "group": "kiosk",
-  "queue_url": "https://sqs.…/pc-001",
-  "result_queue_url": "https://sqs.…/yirang-results",
-  "poll_wait_seconds": 20,
-  "version_root": "C:/ProgramData/yirang/versions",
-  "service_root": "C:/Program Files/KioskApp",
-  "keep_previous_releases": 2,
-  "s3_bucket": "yirang-releases",
-  "s3_region": "ap-northeast-2",
-  "queue_region": "",
-  "queue_endpoint": "",
-
-  "service": {
-    "executable": "app.exe",
-    "arguments": [],
-    "stop_timeout_seconds": 30,
-    "startup_timeout_seconds": 60
-  },
-  "health": {
-    "kind": "http", "host": "127.0.0.1", "port": 8080, "path": "/healthz",
-    "success_threshold": 2, "failure_threshold": 3, "interval_ms": 1000
-  }
-}
-```
-
-`queue_endpoint`·`queue_region` 은 **비우면 `s3_endpoint`·`s3_region` 을 따릅니다.** 저장소와 큐가 같은 엔드포인트(실 AWS 기본값 포함)면 적을 필요가 없고, 서로 다른 제공자를 쓸 때만 채웁니다. 폴백 방향이 *큐가 저장소를 승계*이므로, **저장소만 대체재로 옮기고 큐는 실 AWS SQS 를 쓰는 구성이라면 `queue_endpoint` 를 `https://sqs.<region>.amazonaws.com` 으로 명시해야 합니다** — 비워 두면 SQS 호출이 저장소 엔드포인트로 나갑니다.
-
-`service.executable`은 **릴리스 디렉터리 기준 상대 경로**입니다. 절대 경로를 허용하면 릴리스 밖을 실행할 수 있어 "검증 전 아티팩트를 실행하지 않는다"가 무너집니다.
-
-`group`은 이 기기의 큐가 `DEVICE_QUEUES`에서 갖는 `group`과 같은 값이어야 합니다. 다르면 그룹을 지정한 명령이 전부 거부되고 사유가 결과 큐로 보고됩니다(`yirang results`). 그룹을 쓰지 않는 단일 플릿이면 양쪽 모두 비워 둡니다. 교차 확인은 **그룹 단위**로만 오배달을 걸러냅니다 — 같은 그룹 안에서 큐 URL이 뒤바뀐 경우는 검출하지 못합니다. `result_queue_url`은 명령 큐와 같을 수 없습니다(결과가 명령으로 다시 소비됩니다).
-
-`health.kind`가 `process`면 프로세스 생존만 봅니다. `success_threshold × interval_ms`가 곧 "정상으로 인정하는 최소 생존 시간"이므로, 기동 후 잠깐 살다 죽는 릴리스를 걸러내려면 서비스 기동 시간보다 넉넉하게 잡으십시오.
-
-## CLI 사용법
-
-```bash
-yirang deploy                        # upload_file_list 를 S3 에 올리고 배포를 요청한다
-yirang command download_version rel_1 # S3에 저장된 매니페스트로 기존 릴리스 다운로드를 다시 요청한다
-yirang command current_status         # Agent 명령을 발행한다
-yirang command apply_version rel_1    # release_id 는 두 번째 위치 인자
-yirang results                        # 디바이스가 보고한 결과를 조회한다
-
-# 활성 릴리스 안의 JSON 설정을 부분 병합한다 (적용은 다음 서비스 기동 시)
-yirang command update_configuration app.json --config_values '{"label":"updated"}'
-yirang command restart_service         # 활성 릴리스를 중단 → 재기동 → 헬스체크
-yirang command reboot_device --confirm reboot_device    # 기기 재부팅 예약
-```
-
-설정 파일 없이 인자만으로도 동작합니다.
-
-```bash
-yirang --control_plane_url http://127.0.0.1:8080 \
-       --s3_bucket yirang-releases --s3_region ap-northeast-2 \
-       --upload_file_list build/app.exe,build/config.json \
-       --target_group kiosk \
-       deploy
-```
-
-`deploy`는 **매니페스트를 먼저 만들고 그다음 업로드**합니다. 파일 존재·중복 파일명·SHA-256을 먼저 검사하고, 아티팩트 업로드 후 `manifests/<release_id>.json`을 저장합니다. 업로드가 하나라도 실패하면 배포 요청을 보내지 않습니다. 해시 계산과 업로드는 원본을 각각 읽으므로 실행 중에는 원본 파일을 변경하지 않아야 합니다.
-
-새 `release_id`는 `rel_YYYYMMDD_HHMMSS_<32자리 난수 hex>` 형식입니다. 같은 초에 실행한 배포도 독립적인 객체 키를 사용하며, 기존 릴리스 ID를 사용하는 명령도 계속 허용합니다.
-
-`command download_version <release_id>`는 `deploy`와 같은 S3 설정이 필요하며 저장된 매니페스트를 읽어 다운로드 명령을 발행합니다. 매니페스트가 없는 과거 릴리스는 이 명령으로 재발행할 수 없습니다. `deploy`와 `download_version`은 다운로드까지만 요청하며 실제 서비스 교체는 `command apply_version <release_id>`로 수행합니다.
-
-일부 장치 큐의 발행만 성공해도 API는 HTTP 202를 반환합니다. CLI는 장치별 결과를 출력한 뒤 부분 실패 시 종료 코드 1을 반환합니다. 결과 조회는 GET만 허용하며 HEAD 요청은 큐를 소비하지 않고 405로 거부합니다.
-
-`--output_format json`을 주면 서버 응답 원문을 그대로 출력합니다. `--help`·`--version`은 로그 레벨과 무관하게 표준 출력으로 나갑니다.
-
-## 배포 명령
-
-큐로 오가는 봉투는 `{command, payload, target_group, reply_queue_url}` 네 필드입니다. Agent는 `command`로 핸들러 맵에서 처리기를 찾습니다.
-
-`target_group`은 선택 필드이며, 값이 있으면 Agent가 자기 설정의 `group`과 대조해 다를 때 명령을 거부하고 사유를 결과 큐로 보고합니다 — 큐 URL 오설정·기기 교체 시의 오배달 방어입니다. 서버 측 큐 목록(환경변수)과 기기 측 `group`(설정 파일)은 출처가 독립이라 교차 확인이 성립합니다.
-
-| 명령 | 동작 |
-|------|------|
-| `download_version` | 릴리스를 `<version_root>/<release_id>/`로 내려받고 파일마다 SHA-256 검증 |
-| `apply_version` | 프로세스 중단 → 교체 → 재시작 |
-| `current_status` | 디스크 용량·코어 수·받아둔 버전 목록 보고 |
-| `clean_old_version` | `version_root` 하위 정리 — **CLI가 확인을 요구합니다**(아래) |
-| `rollback_version` | 지정 버전으로 되돌리기 |
-| `update_configuration` | 활성 릴리스 안의 JSON 설정 파일을 부분 병합 — 적용은 다음 서비스 기동 시 |
-| `restart_service` | 활성 릴리스를 중단 → 재기동 → 헬스체크 (릴리스는 바뀌지 않음) |
-| `reboot_device` | 기기 재부팅 예약 — **CLI가 확인을 요구합니다** |
-
-`clean_old_version`은 대상 기기의 받아둔 버전을 **전부** 지우고, `target_group`이 비어 있으면 대상이 **등록된 전체 디바이스**입니다. 그래서 CLI가 발행 전에 확인을 받습니다 — 대화형 터미널에서는 명령 이름(`clean_old_version`)을 그대로 입력해야 하고, 파이프·CI처럼 터미널이 아니면 `--confirm clean_old_version`이 없으면 거부합니다.
-
-```bash
-yirang command clean_old_version --confirm clean_old_version    # 비대화형(스크립트·CI)
-```
-
-`reboot_device`도 같은 이유로 확인 대상입니다 — `target_group`이 비면 플릿 전체가 내려가고, 재부팅은 되돌릴 수 없습니다.
-
-가드는 CLI에만 있습니다. REST API를 직접 호출하면 확인 없이 발행됩니다.
-
-Agent는 재시도해도 결과가 같은 실패(계약 위반·해시 불일치·객체 부재)를 보고한 뒤 메시지를 소비하고, 일시적 실패는 같은 메시지 연속 5회까지만 재시도합니다. 최종 상한은 큐 쪽에 두는 것이 원칙이므로 **디바이스 명령 큐에는 redrive 정책(`maxReceiveCount` + DLQ)을 설정하십시오.**
-
-## 개요
-
-| 항목 | 내용 |
-|------|------|
-| 언어 표준 | C++23 (CLI · Agent) + Go 1.26+ (REST API 서버 한 곳) |
-| 빌드 시스템 | CMake 3.21+ (Ninja 권장) / Go 모듈 |
-| 패키지 관리 | vcpkg (`~/vcpkg`) / Go modules |
-| 지원 플랫폼 | Windows x64 / Linux x64 (macOS는 개발용) |
-| CppToolkit | submodule 포함 (`.cpptoolkit`) — Utilities · AWSService |
-| 외부 인프라 | S3(또는 MinIO) · SQS |
-| 테스트 | Google Test + ctest (C++) / `go test -race` (Go) |
-
-## 구조
-
-```mermaid
-flowchart TD
-    subgraph apps["앱 — core 정적 라이브러리 + 얇은 실행 파일"]
-        AgentExe["yirang-agent<br/>(YirangAgent/)"] --> AgentCore["YirangAgentCore"]
-        CLIExe["yirang<br/>(DeployCLI/)"] --> CLICore["DeployCLICore"]
-    end
-
-    subgraph libs["RolloutKit/ — 모듈 디렉터리 1개 = CMake 타겟 1개"]
-        Artifact["Artifact<br/>S3 업로드·다운로드·객체 키"]
-        Messaging["Messaging<br/>SQS 소비·발행"]
-        Release["Release<br/>릴리스 매니페스트·SHA-256"]
-        Install["Install<br/>버전 디렉터리 설치·활성 포인터"]
-        Deploy["Deploy<br/>중단·교체·재시작·자동 롤백"]
-        Process["Process<br/>프로세스 기동·중지·상태"]
-        Health["Health<br/>프로세스·TCP·HTTP 헬스체크"]
-    end
-
-    subgraph toolkit[".cpptoolkit — CppToolkit 서브모듈"]
-        AWSService["AWSService"]
-        Utilities["Utilities"]
-    end
-
-    subgraph goapp["Go — CMake와 독립"]
-        RestAPI["RestAPI/ — REST API 서버 (cmd/api)"]
-    end
-
-    AgentCore --> Artifact
-    AgentCore --> Messaging
-    AgentCore --> Release
-    AgentCore --> Deploy
-    AgentCore --> Utilities
-    CLICore --> Artifact
-    CLICore --> Release
-    CLICore --> Utilities
-    Deploy --> Install
-    Deploy --> Process
-    Deploy --> Health
-    Artifact --> AWSService
-    Messaging --> AWSService
-    Health --> Process
-```
-
-화살표는 `target_link_libraries` 실측 방향(소비 → 피소비)입니다. `Process`·`Health`는 `Deploy`(배포 실행기)를 거쳐 Agent 실행 경로에 연결되어 있습니다 — 프로세스 중단·재시작과 readiness 판정·자동 롤백이 이 경로에서 동작합니다.
-
-| 경로 | 내용 |
-|------|------|
-| `CMakeLists.txt` | 루트 빌드 정의 (플랫폼 분기, 모듈 등록) |
-| `RolloutKit/` | 라이브러리 모듈 7개 (`Artifact`·`Messaging`·`Process`·`Health`·`Release`·`Install`·`Deploy`) |
-| `build.sh` | macOS / Linux 빌드 |
-| `vcpkg.json` | 의존성 매니페스트 (builtin-baseline 고정) |
-| `tests/` | gtest (189건) |
-| `scripts/` | 부가 스크립트 (build.bat) |
-| `custom-triplets/` | macOS SDK 전달용 vcpkg triplet |
-| `.cpptoolkit/` | CppToolkit 서브모듈 |
-| `docs/` | 설계·검증 문서 (로컬 전용, .gitignore 대상) |
-| `.github/` | PR 템플릿 |
-
-C++ 라이브러리 모듈은 `RolloutKit/` 하위에 **디렉터리 1개 = CMake 타겟 1개**로 배치합니다(타겟명은 디렉터리명 그대로 — 경로를 합성하지 않습니다). 소비 측은 경로 접두어 없이 `#include "ReleaseManifest.h"` 처럼 포함합니다(flat include). 앱 디렉터리(`YirangAgent/`·`DeployCLI/`)만 core 정적 라이브러리 + 얇은 실행 파일 구성이라 타겟이 2개입니다.
-
-`RestAPI/`는 독립 Go 모듈이라 CMake 빌드와 서로를 요구하지 않습니다.
-
-## 빌드
-
-### macOS / Ubuntu
+저장소 루트에서 시작합니다. C++23을 지원하는 컴파일러, CMake 3.21 이상, Ninja, Git, vcpkg, Go 1.26.4 이상이 필요합니다. 서브모듈과 vcpkg 의존성을 처음 받으려면 네트워크 연결이 필요합니다. `VCPKG_ROOT`의 기본 경로는 `$HOME/vcpkg`입니다.
 
 ```bash
 git submodule update --init --recursive
-
-./build.sh                       # Release
-./build.sh --debug               # Debug
-./build.sh --clean               # build/ 삭제 후 재구성
-./build.sh --target yirang -j 8
+./build.sh -j4
+(cd RestAPI && go build -o ../build/out/yirang-api ./cmd/api)
+./build/out/yirang --version
+(cd build && ctest --output-on-failure)
+(cd RestAPI && gofmt -l . && go vet ./... && go build ./... && go test -race -count=1 ./...)
 ```
 
-환경 변수: `VCPKG_ROOT`(기본 `~/vcpkg`), `BUILD_TYPE`, `CXX`(컴파일러 — macOS SDK 프로브에도 사용), `SDKROOT`(macOS SDK 강제 지정)
+`gofmt -l .`의 출력도 비어 있어야 합니다. 기본 CTest에서는 외부 연결이 필요한 S3·SQS 시험 두 건을 건너뜁니다. macOS와 Linux에서 아래 명령을 실행하면 실제 바이너리와 로컬 스택을 이용해 검증할 수 있습니다.
 
-### Windows
+```bash
+python3 tests/e2e/transport.py build/out/yirang-api build/out/yirang-agent
+export COMPOSE_PROJECT_NAME="yr-local-$(id -u)-$$"
+./tests/e2e/run_integration.sh
+./tests/e2e/run_scenarios.sh
+./tests/e2e/stack.sh down
+```
+
+- 테스트용 Docker Compose, Python 3, `jq`, `curl`, `lsof`, Go가 필요합니다. 루프백 포트 8333, 9324, 18099를 비워 두십시오. API 포트는 `YIRANG_E2E_API_PORT`로 바꿀 수 있습니다.
+- `transport.py`는 임시 포트에서 큐 호출별로 503 응답을 두 번 돌려주고 재시도와 종료 시한을 확인합니다. 실제 AWS 계정은 사용하지 않습니다.
+- `run_scenarios.sh`는 지정된 로컬 시험 큐를 비우고 실제 서비스 프로세스를 종료·재시작합니다. **전용 스택과 일반 사용자 계정**을 사용하십시오. 재부팅 권한 거부를 확인하기 때문에 root 실행은 차단합니다. `--measure`는 별도의 성능 측정 모드입니다.
+- 시험이 중단되면 같은 셸에서 `./tests/e2e/stack.sh down`을 실행하십시오. 이 명령은 해당 Compose 프로젝트의 컨테이너와 볼륨을 제거합니다. 실행별 로그와 상태 파일은 `build/e2e-workspace-*/` 아래에 남습니다.
+- `./build.sh --debug`로 Debug 빌드를 지정할 수 있습니다. 의존성 변경 후 `./build.sh --clean -j4`를 사용하면 `build/`의 기존 패키지와 로그까지 삭제됩니다.
+
+## 배포 준비
+
+### 1. 큐와 버킷
+
+기기마다 명령 큐 하나를 만들고 결과 큐 하나를 공유합니다. 세 프로그램은 같은 AWS 리전과 이름을 사용해야 합니다. S3와 SQS가 다른 리전이면 Agent에 `queue_region`을 별도로 설정하십시오. S3 버킷은 비공개로 두고 각 주체의 AWS 자격증명을 분리합니다.
+
+| 주체 | 허용 범위 |
+|---|---|
+| CLI | 대상 버킷의 `releases/*`와 `manifests/*`에 `s3:PutObject`와 `s3:GetObject`. 서명 발급 주체의 읽기 권한이 필요합니다. |
+| API | 등록한 명령 큐의 `sqs:SendMessage`, 결과 큐의 `sqs:ReceiveMessage`와 `sqs:DeleteMessage` |
+| Agent | 자기 명령 큐의 `sqs:ReceiveMessage`와 `sqs:DeleteMessage`, 결과 큐의 `sqs:SendMessage` |
+
+[큐 템플릿](packaging/aws/queues.yml)은 표준 큐 하나와 그 큐 전용 DLQ를 만듭니다. 각 명령 큐와 결과 큐에 따로 적용하십시오. `QueueName`은 1~76자의 영문·숫자·하이픈·밑줄이며, `SenderRoleArns`와 `ReceiverRoleArn`에는 실제 IAM 역할 ARN을 지정합니다. 명령 큐에는 API와 그 기기 역할을, 결과 큐에는 기기 역할 목록과 API 역할을 각각 발신자와 수신자로 지정합니다.
+
+템플릿의 기본값은 가시성 제한 300초, 보관 기간 원본 4일과 DLQ 14일, 최대 수신 횟수 5회입니다. 서버 측 암호화와 TLS 정책이 설정됩니다. 삭제·교체 시 큐와 정책을 보존하므로 이전 리소스도 관리 대상입니다. 운영 전에 [SQS 권한 설계](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-least-privilege-policy.html)와 [CloudFormation 큐 옵션](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-sqs-queue.html)을 대조하십시오.
+
+### 2. 개발자 PC
+
+기기 목록은 API가 관리합니다. 아래 예시의 큐 URL과 역할 ID, 기기 ID를 실제 등록값으로 바꾸고 API 전용 자격증명이 있는 셸에서 실행하십시오. `sender_id`는 결과 큐 발신자 검증용 IAM 고유 ID이며 ARN이나 세션 이름을 넣지 않습니다.
+
+```bash
+export AWS_REGION=ap-northeast-2
+export DEVICE_QUEUES='[{"name":"kiosk-seoul-001","group":"kiosk","url":"https://sqs.ap-northeast-2.amazonaws.com/000000000000/yirang-kiosk-001","sender_id":"AROAEXAMPLEDEVICE01"}]'
+export RESULT_QUEUE_URL="https://sqs.ap-northeast-2.amazonaws.com/000000000000/yirang-results"
+export BIND_ADDRESS=127.0.0.1
+./build/out/yirang-api
+```
+
+다른 셸에서 `curl -fsS http://127.0.0.1:8080/readyz`로 등록 정보를 확인합니다. 이 경로는 AWS 권한과 실제 큐 접근 성공까지 확인하지 않습니다. [API 설정과 계약](RestAPI/README.md)에 결과 저장 경로와 조회 옵션이 있습니다.
+
+CLI는 [설정 예시](DeployCLI/yirang_deploy_configurations.sample.json)를 로컬 파일로 복사해 사용합니다. `s3_bucket`, `s3_region`, `target_group`, 업로드할 파일 경로를 채웁니다. `control_plane_url`은 로컬 REST API의 주소입니다. `target_group`을 비우면 등록된 모든 기기에 발행됩니다.
+
+명령행 그룹 옵션은 `--target_group kiosk`처럼 밑줄로 씁니다. 등록되지 않은 옵션, 값이 빠진 옵션, 값을 여러 번 지정한 옵션은 발행 전에 거부합니다. 이력은 `yirang results history`로 조회합니다.
+
+```bash
+mkdir -p "$HOME/.config/yirang"
+cp -n DeployCLI/yirang_deploy_configurations.sample.json "$HOME/.config/yirang/cli.json"
+```
+
+### 3. 기기
+
+[Agent 설정 예시](YirangAgent/yirang_agent_configurations.sample.json)의 값은 예시 전용입니다. 설치 패키지가 배치한 `agent.json`에서 기기별 값을 편집하고 설치 경로와 권한은 유지하십시오.
+
+| 설정 | 확인 사항 |
+|---|---|
+| `device_id`, `group` | API의 `name`, `group`과 동일하게 지정합니다. 기기에서도 대상 그룹을 대조합니다. |
+| `queue_url`, `result_queue_url` | 자기 명령 큐와 공유 결과 큐를 각각 지정합니다. 명령 큐와 결과 큐가 같으면 시작을 거부합니다. |
+| `s3_bucket`, `s3_region` | CLI와 일치시킵니다. 운영 AWS에서는 `s3_endpoint`와 `queue_endpoint`를 비웁니다. `queue_endpoint`와 `queue_region`은 비어 있으면 각각 `s3_endpoint`와 `s3_region`을 따릅니다. `queue_url`은 필수입니다. |
+| `version_root`, `service_root` | 서로 독립적인 쓰기 가능한 경로를 사용합니다. 중첩과 링크를 통한 경로 중복을 피하십시오. |
+| `service.executable`, `service.arguments` | 활성 릴리스 기준 상대 실행 파일명과 문자열 배열입니다. CLI는 파일의 마지막 이름만 설치 경로로 사용합니다. 같은 이름이 두 번 포함된 묶음은 거부합니다. |
+| `health` | `process`, `tcp`, `http` 중 선택합니다. HTTP는 실제 준비 상태를 나타내는 호스트·포트·경로·예상 코드를 사용합니다. |
+| `service.watchdog_enabled` | 배포용 기본 설정은 `false`입니다. 켜면 실행 중 비정상 종료를 감시합니다. 60초 내 3회 재시작 후 다음 장애에서 정상 복구판으로 한 번 전환을 시도합니다. |
+| `poll_wait_seconds`, `visibility_timeout_seconds` | 기본 20초와 300초입니다. 가시성 제한은 가장 긴 다운로드, 중지, 준비 검사, 실패 복구와 결과 보고까지 고려해 정합니다. |
+
+로컬 실행 시 `./build/out/yirang-agent --config_path /경로/agent.json`을 사용합니다. 기기에서는 서비스 계정으로 SQS에 접근할 수 있어야 합니다. 서비스에는 Agent의 AWS 환경 자격증명을 넘기지 않습니다. Agent가 담당할 프로그램은 신뢰하는 바이너리여야 하며 포그라운드에서 실행해야 합니다.
+
+## 배포와 복구
+
+### 첫 배포
+
+CLI 전용 S3 자격증명을 사용하는 셸에서 작업합니다. 기기 설정의 `service.executable`이 `app.exe`이고 같은 그룹의 단일 기기가 등록된 예입니다. 경로와 그룹을 실제 값으로 변경하십시오.
+
+```bash
+cli=./build/out/yirang
+cfg="$HOME/.config/yirang/cli.json"
+"$cli" command current_status --config_path "$cfg" --target_group kiosk
+"$cli" results --config_path "$cfg" --output_format json
+```
+
+상태 응답에 예상한 기기 ID가 보이면 파일을 게시합니다.
+
+```bash
+publication=$("$cli" deploy --config_path "$cfg" --target_group kiosk \
+  --upload_file_list ./dist/app.exe,./dist/app.json --output_format json) &&
+release_id=$(printf '%s' "$publication" | jq -er '.data.release_id') &&
+printf '%s\n' "$publication" | jq '.data | {release_id,request_id,targeted,published}'
+```
+
+**큐 발행과 기기 적용은 별도 단계입니다.** CLI의 종료 코드가 0인지 확인하고 `targeted`와 `published`를 대조합니다. 일부 큐만 발행에 성공하면 CLI는 실패 코드로 종료합니다. 성공한 큐에는 이미 명령이 전달됐을 수 있습니다. `--output_format json`을 사용하면 진단은 표준 오류로 나가고 응답은 표준 출력에서 읽을 수 있습니다.
+
+```bash
+"$cli" results --config_path "$cfg" --output_format json |
+  jq '.data.reports[]? | {device_id,request_id,command,success,detail}'
+```
+
+각 기기에 대해 발행 시 받은 `request_id`의 `download_version` 성공을 확인할 때까지 새 결과를 수집합니다. 결과 큐는 한 번에 최대 10건씩 읽습니다. 대상 기기가 모두 준비되면 적용을 요청합니다.
+
+```bash
+"$cli" command apply_version "$release_id" --config_path "$cfg" --target_group kiosk --output_format json
+"$cli" results --config_path "$cfg" --output_format json
+"$cli" results latest --config_path "$cfg" --output_format json
+"$cli" results history --config_path "$cfg" --output_format json
+```
+
+적용 요청에서 받은 새 `request_id`로 `apply_version` 성공을 확인합니다. `results`는 새 결과를 로컬에 저장한 뒤 큐에서 수신 확인합니다. `latest`와 `history`는 이미 수집한 기록을 조회합니다. 120일은 수집 시점부터 계산합니다. 조회하지 않은 결과는 큐 보관 기간이 지나면 사라질 수 있으므로 정기적으로 수집하십시오.
+
+### 명령 8종
+
+표의 인자는 `yirang command` 뒤에 넣고 `--config_path`와 `--target_group`을 지정합니다.
+
+| 인자 | 동작 |
+|---|---|
+| `current_status` | 기기 ID, 캐시 목록, 디스크 용량과 하드웨어 동시성 정보를 조회합니다. |
+| `download_version <id>` | 게시된 `manifests/<id>.json`을 다시 읽고 새 서명 URL로 다운로드를 요청합니다. |
+| `apply_version <id>` | 캐시를 다시 검증하고 적용합니다. 같은 설치 파일과 정상 프로세스가 확인되면 PID를 유지합니다. |
+| `rollback_version <id>` | 보존된 설치본으로 복귀합니다. 복귀 대상이 기동·준비 확인에 실패하면 직전에 정상 동작한 서비스를 다시 기동합니다. |
+| `update_configuration app.json --config_values '{"label":"new"}'` | 활성 릴리스에 있는 JSON 객체를 재귀 병합합니다. 변경 사항은 다음 서비스 기동에 반영됩니다. |
+| `restart_service` | 활성 서비스만 재시작하고 준비 상태를 확인합니다. 실패해도 다른 버전으로 전환하지 않습니다. |
+| `clean_old_version --confirm clean_old_version` | **다운로드 캐시 전체**를 정리합니다. 활성 서비스와 설치본은 유지됩니다. |
+| `reboot_device --confirm reboot_device` | 권한이 있을 때 1분 뒤 기기 재부팅을 예약합니다. 성공 응답은 예약 결과입니다. |
+
+마지막 두 명령은 대화형으로 명령명을 입력하거나 위와 같이 명시적으로 승인해야 합니다. 기본 Linux 설치 계정에는 재부팅 권한이 없습니다. 일반적인 배포를 위해 Agent에 관리자 권한을 부여하지 마십시오.
+
+### 운영 중 문제가 생기면
+
+| 증상 | 대응 |
+|---|---|
+| URL이 만료되거나 서명 확인 실패 | 버킷·리전, 엔드포인트, 기기 시각과 서명자 자격증명을 확인합니다. `command download_version <id>`로 새 URL을 발급합니다. 기본 수명은 1시간이며 [임시 자격증명 만료](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html)가 더 빠를 수 있습니다. |
+| 설치 파일·해시 불일치 | 기존 서비스를 유지하고 캐시를 다시 내려받습니다. `.yirang-checksums.json`은 Agent가 관리합니다. 수동으로 변경하지 마십시오. |
+| 서비스가 준비되지 않음 | 결과의 `detail`과 기기 로그에서 실패 단계와 복구 성공 여부를 확인합니다. 최초 배포라면 실행 파일·인자·준비 확인 설정을 수정한 뒤 새 요청으로 재시도합니다. |
+| 이전 설치본이 정리됨 | 해당 릴리스를 `download_version`으로 다시 받고 성공 확인 후 `apply_version`을 요청합니다. |
+| 복구용 설치본과 새 캐시의 내용이 다름 | 자동 복구에 쓰는 설치본을 보존하기 위해 교체를 거부합니다. 보관한 설치본으로 돌아가려면 `rollback_version`을, 변경한 파일을 배포하려면 새 릴리스 ID를 사용하십시오. |
+| 같은 ID로 교체 중 준비 확인 결과를 저장하지 못함 | 저장 공간과 쓰기 권한을 복구하십시오. 서비스가 실행 중이면 같은 캐시로 `apply_version`을 다시 요청하고, 종료됐다면 Agent를 재시작해 복구 결과를 확인하십시오. 교체가 확정될 때까지 다른 릴리스로 전환할 수 없습니다. |
+| 명령이 중복 전달됨 | 상태 변경 요청의 ID와 내용을 15일간 대조합니다. 같은 ID로 다른 내용을 보내지 마십시오. 실행 여부가 불확실한 재부팅·정리는 기기 상태를 먼저 확인합니다. |
+| 결과 누락 | 등록한 이름과 기기 ID, 발신자 ID, 결과 큐, 보관 기간과 API의 이력 파일 쓰기 권한을 확인합니다. 결과 보고 전송 실패만으로 명령을 다시 실행하지 않습니다. |
+| DLQ에 메시지가 쌓임 | 원본 큐·기기 로그·요청 ID·실패 사유를 대조합니다. 만료 URL은 다시 발급하고, 복구가 확인된 메시지만 [재처리 절차](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-configure-dead-letter-queue-redrive.html)에 따라 처리합니다. |
+
+Agent는 잘못된 봉투나 영구 오류를 보고한 뒤 소비합니다. 일시 실패는 재수신 대상이며 같은 메시지가 연속으로 5회 실패하면 소비를 끝냅니다. DLQ에는 수신 확인이 되지 않아 큐의 재전달 한도에 이른 메시지가 들어갑니다. 실패 보고 수와 DLQ 메시지 수는 일치하지 않을 수 있습니다.
+
+### 디스크와 설정의 수명
+
+| 경로 | 내용 |
+|---|---|
+| `<version_root>/<id>/` | 다운로드 원본과 검증 목록 |
+| `<service_root>/releases/<id>/` | 설치된 서비스 파일과 설치 시 확인한 해시 목록. 설정 병합은 이 사본만 바꿉니다. |
+| `<service_root>/state.json` | 활성판, 이전판, 자동 복구 후보, 기동·복구 진행 상태 |
+| `<service_root>/runtime.json` | 실행 중인 프로세스와 시작 시각·부팅 식별자 |
+| `<service_root>/commands.json` | 요청 지문과 처리 결과. 설치 경로를 사용하지 않는 구성에서는 별도 캐시 인접 파일을 사용합니다. |
+
+Agent는 두 저장 경로를 잠급니다. 같은 경로를 공유하는 Agent를 중복 실행하지 마십시오. 서비스 설정을 변경한 뒤 같은 버전을 명시적으로 다시 적용하면 캐시의 원본 설정으로 돌아갈 수 있습니다. 영구적인 설정 변경은 다음 배포 파일에 반영하십시오. Agent가 중단된 뒤에는 남아 있는 서비스 프로세스를 확인해 인계하고, 적용 또는 복구가 미확정이면 준비 확인을 다시 수행합니다.
+
+## 설치 패키지
+
+### Linux
+
+systemd가 있는 대상에서 사용합니다. Linux 빌드 환경에 CPack, `dpkg-dev`, `fakeroot`, RPM 빌드 도구가 있어야 합니다.
+
+```bash
+(cd build && cpack -G DEB && cpack -G RPM)
+```
+
+`build/packages/`에서 배포판에 맞는 패키지를 선택합니다. Debian 계열에서는 `sudo apt install ./build/packages/yirang-agent_0.1.0_amd64.deb`, RPM 계열에서는 `sudo dnf install ./build/packages/yirang-agent-0.1.0-1.x86_64.rpm`을 사용합니다. 대상 배포판의 런타임 라이브러리 호환성을 확인하십시오.
+
+1. `/etc/yirang-agent/agent.json`의 기기 설정을 채웁니다. 소유자와 모드는 `root:yirang-agent`, `0640`을 유지합니다.
+2. 서비스 계정에 기기별 권한을 제공합니다. 환경 파일이 필요하면 `/etc/yirang-agent/environment`를 root만 읽을 수 있게 관리합니다. 운영 자격증명을 소스와 JSON 예시에 넣지 마십시오.
+3. 아래 명령으로 설치 상태를 확인하고 서비스를 활성화합니다.
+
+```bash
+sudo ./packaging/linux/verify.sh
+sudo systemctl enable --now yirang-agent
+systemctl is-active yirang-agent
+sudo journalctl -u yirang-agent -n 50 --no-pager
+```
+
+상태는 `/var/lib/yirang-agent/`, 로그는 `/var/log/yirang-agent/`에 둡니다. 설정 변경 후에는 `sudo systemctl restart yirang-agent`를 실행합니다. 서비스는 `KillMode=process`로 Agent 재시작 시 기존 프로그램을 인계합니다. 패키지 제거 전에는 배포한 프로그램을 별도로 종료할지 확인하십시오. 제거 시 사용자 설정과 데이터가 남습니다.
+
+### Windows x64
+
+Visual Studio의 C++ 개발 환경과 vcpkg가 있는 개발자 명령 프롬프트에서 실행합니다. 정적 트리플릿 `x64-windows-static`을 사용합니다.
 
 ```bat
 scripts\build.bat Release
-scripts\build.bat Debug --clean
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-환경 변수: `VCPKG_ROOT`(기본 `%USERPROFILE%\vcpkg`)
+다중 구성 생성기의 산출물은 `build\out\Release\`에 있습니다. MSI는 [CI의 패키지 작업](.github/workflows/verify.yml)처럼 Linux의 `wixl`과 `msitools`로 만듭니다. Windows에서 생성한 `build/packaging/`의 `agent.json`, `version.txt`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt`와 실행 파일을 같은 상대 경로로 옮긴 다음 `./packaging/windows/build.sh build build/out/Release/yirang-agent.exe`를 실행합니다.
 
-`build.bat`은 생성기를 지정하지 않으므로 Visual Studio multi-config 생성기가 선택됩니다. 이 경우 산출물 경로와 테스트 명령이 config 하위로 갈라집니다.
+관리자 권한으로 MSI를 설치한 후 `%ProgramData%\YirangRollout\agent.json`을 편집합니다. 서비스 모드에서 `data/` 상대 경로는 설정 파일 위치를 기준으로 합니다. `LocalService`가 필요한 SQS 권한과 네트워크에 접근할 수 있어야 합니다.
 
-> Windows 빌드는 아직 통과하지 않습니다. `RolloutKit/Process/` 모듈의 Windows 구현(`CreateProcessW`·Job Objects)이 없어 `CMakeLists.txt`가 `WIN32`에서 명시적으로 실패합니다.
-
-### REST API 서버
-
-```bash
-cd RestAPI
-go build ./...
-DEVICE_QUEUES='[{"name":"pc-001","url":"https://sqs.…/pc-001","group":"kiosk"}]' go run ./cmd/api
+```powershell
+Start-Service -Name YirangAgent
+Get-Service -Name YirangAgent
 ```
 
-### 산출물
+Windows 서비스는 대화형 데스크톱을 제공하지 않습니다. 서비스는 자동 시작으로 등록되며, 사용자 설정과 데이터는 제거·재설치 때 보존됩니다. 실기에서 설치 ACL과 서비스 계정 접근을 별도로 확인하십시오.
 
-| 경로 | 내용 |
-|------|------|
-| `build/out/yirang` | CLI |
-| `build/out/yirang-agent` | Agent |
-| `build/lib/` | 모듈 정적 라이브러리 |
+## 버전 호환과 검증 범위
 
-Windows multi-config 생성기에서는 `build\out\<Config>\`, `build\lib\<Config>\` 하위로 갈라집니다.
+- 새 배포 메시지에는 파일별 `download_url`이 필요합니다. 기존 발행자의 메시지를 정리하고 CLI·API·Agent를 함께 갱신하십시오. 오래된 캐시는 새 CLI로 다시 다운로드합니다. 큐에 보관되는 서명 URL은 만료 전까지 비밀 정보로 다루십시오.
+- [검증 워크플로](.github/workflows/verify.yml)에는 Linux와 Windows의 빌드·시험, Go 레이스 검사, Linux 호환 스택 배포, 패키지 생성·설치 검증이 등록돼 있습니다.
+- macOS arm64와 Ubuntu 24.04 x86_64에서 로컬 통합 시험 및 배포 시나리오를 검증했습니다. Ubuntu 24.04의 DEB와 Fedora 44의 RPM은 각각 별도 가상 머신에서 설치, 서비스 재시작, 재설치, 재부팅 후 자동 시작, 제거 후 설정 보존을 확인했습니다. Ubuntu에서는 첫 적용 도중 전원을 차단한 뒤 같은 디스크에서 복구해 원래 요청의 성공 보고를 확인했습니다.
+- Windows용 CLI·API와 MSI로 설치한 Agent를 함께 실행해 배포·설정·재시작·재적용·제거를 Wine에서 확인했습니다. 네이티브 MSVC 빌드, Windows 서비스와 설치 권한은 [커밋별 CI 결과](https://github.com/ngee044/yirang-rollout/actions/workflows/verify.yml)에서 확인하십시오. 실제 AWS IAM·TLS와 물리 기기 재부팅은 별도 검증 대상입니다.
 
-## 테스트
+공통 C++ 모듈은 [RolloutKit](RolloutKit), 통합 시험과 샘플 프로그램은 [tests/e2e](tests/e2e)에 있습니다.
 
-```bash
-cd build && ctest --output-on-failure      # C++ 189건
-cd RestAPI && go test -race ./...          # Go 4패키지 53건
-```
+### 라이선스
 
-Windows(multi-config 생성기)에서는 config를 명시합니다.
-
-```bat
-cd build && ctest -C Release --output-on-failure
-```
-
-S3·SQS 통합 테스트 2건은 환경변수(`YIRANG_TEST_S3_ENDPOINT` 등)가 없으면 건너뜁니다. E2E 스택(SeaweedFS + ElasticMQ)을 띄우고 두 건까지 실행하려면:
-
-```bash
-./tests/e2e/run_integration.sh            # 스택 기동 → 환경변수 주입 → ctest 189건 (건너뜀 0)
-./tests/e2e/run_scenarios.sh              # 명령 8종을 덮는 시나리오 7건 (배포·교체·롤백·설정 갱신·재부팅·정리)
-./tests/e2e/stack.sh down                 # 스택 정리
-```
-
-`run_scenarios.sh` 는 실제 산출물(`build/out/yirang`·`yirang-agent`)과 `RestAPI` 를 띄워 **업로드 → REST 발행 → SQS 소비 → S3 다운로드·SHA-256 검증 → 설치 → 중단·교체·재시작 → 헬스체크 → 자동/수동 롤백**까지 사람 개입 없이 재현하고 판정합니다.
-
-## 진행 상황
-
-배포 경로 **14단계가 전부 돕니다.** v1 배포·적용 → v2 교체 → 수동 롤백 → 자동 롤백까지 실측했습니다(2026-08-09 수동 실행). 이 시나리오는 `./tests/e2e/run_scenarios.sh` 로 **자동 재현**됩니다(2026-08-26 실측 4건 통과).
-
-```mermaid
-flowchart LR
-    subgraph cli["yirang (CLI)"]
-        A[업로드] --> B[REST 요청]
-    end
-    subgraph api["RestAPI (Go)"]
-        C[검증] --> D[fanout]
-    end
-    subgraph agent["yirang-agent"]
-        E[소비] --> F[라우팅] --> G[다운로드·SHA-256]
-        G --> I[설치] --> J[포인터 교체] --> K[재시작] --> L[readiness]
-        L -->|실패| M[자동 롤백]
-        L --> H[결과 보고]
-        M --> H
-    end
-    B --> C
-    D --> E
-```
-
-| 모듈 | 상태 |
-|------|------|
-| S3 저장소 (`RolloutKit/Artifact/`) | ✅ 완료 |
-| SQS 소비·발행 (`RolloutKit/Messaging/`) | ✅ 완료 |
-| 릴리스 매니페스트 (`RolloutKit/Release/`) | ✅ 완료 |
-| Agent 데몬 (`YirangAgent/`) | ✅ 완료 — 명령 8종 전부 동작 |
-| REST API 서버 (`RestAPI/`) | ✅ 완료 (인증은 의도적 제외, 상태 영속화 미구현) |
-| 프로세스 제어 (`RolloutKit/Process/`) | ✅ 완료 (POSIX) — `RolloutKit/Deploy/`를 통해 Agent 실행 경로에 연결됨 |
-| 헬스체크 (`RolloutKit/Health/`) | ✅ 완료 — readiness 판정·자동 롤백에 사용 |
-| CLI (`DeployCLI/`) | ✅ 완료 — `deploy`·`command`·`results`. S3 업로드 + REST 호출 |
-| 릴리스 설치기 (`RolloutKit/Install/`) | ✅ 완료 — 원자적 배치·활성 포인터 교체·되돌리기·정리 |
-| 배포 실행기 (`RolloutKit/Deploy/`) | ✅ 완료 — 중단 → 교체 → 재시작 → readiness, 실패 시 자동 롤백 |
-| E2E 데모 환경 | ✅ 완료 — `tests/e2e/` (SeaweedFS + ElasticMQ). `run_integration.sh` 통합 게이트 + `run_scenarios.sh` 시나리오 **7건**(명령 8종 전부) 자동 재현 |
-| Windows 지원 | ❌ 미착수 — `RolloutKit/Process/`의 Windows 구현이 없어 configure가 실패합니다 |
-
-**차단 요인이 없습니다.** 남은 작업(멱등 키·결과 집계·Windows 지원·CI)은 서로 독립이라 병렬로 진행할 수 있습니다.
-
-단계별 실측 판정(`file:line` 근거)과 세부 계획은 `docs/task_list.md` §1.2~1.5(로컬 전용)를 참조합니다.
-
-## 코드 규약
-
-- 포맷: `.clang-format` (GNU 기반, 탭 들여쓰기, 170 컬럼) — 커밋 전 `clang-format -i <파일>`
-- C++ 오류는 예외가 아니라 `std::expected<T, std::string>` 반환값으로 전파합니다.
-- Go는 `gofmt`·`go vet` 통과가 전제이며, 오류는 래핑해 전파하고 `errors.Is`/`errors.As`로 판별합니다.
-- 명명·수명 관리·모듈 배치 규약: `docs/CODING_CONVENTION.md` (로컬 전용)
-
-## 문서
-
-`docs/` 하위에 설계·검증 문서를 둡니다(로컬 전용, `.gitignore` 대상). 범위의 단일 출처는 `docs/project_concept.md`입니다.
-
-> 루트의 `yirang-rollout-architecture.md`는 **초기 설계 문서**입니다. Control Plane·gRPC·Site Relay를 갖춘 플릿 관리 플랫폼을 기술하고 있으며, 2026-08-08 재기획으로 대부분이 현재 범위를 벗어났습니다. 플랫폼 추상화(§17)·릴리스 디렉터리(§18)·헬스체크(§22) 등 일부만 유효합니다.
+프로젝트 본체에는 [MIT 라이선스](LICENSE)가 적용됩니다. CLI와 Agent가 사용하는 [CppToolkit 라이선스](https://github.com/ngee044/CppToolkit/blob/fa32d37701f1bcda3422f61d5962844d055854c7/LICENSE)는 상업적 사용에 저자의 사전 서면 동의를 요구합니다. 상업적 사용 전 해당 동의를 확인하십시오. DEB와 RPM은 `/usr/share/doc/yirang-agent/copyright`에, MSI는 설치 폴더의 `LICENSE`와 `THIRD-PARTY-NOTICES.txt`에 해당 고지를 포함합니다.

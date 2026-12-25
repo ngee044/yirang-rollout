@@ -1,198 +1,161 @@
-# RestAPI — yirang-rollout 배포 REST API 서버
+# RestAPI
 
-`DeployCLI`(C++)와 디바이스 큐 사이에 놓이는 발행 주체입니다. CLI는 큐 URL을 알지 못하며, 대상 디바이스 목록은 이 서버가 소유합니다.
+개발자 PC에서 실행하는 Go 서버입니다. 등록된 기기와 그룹을 기준으로 SQS에 명령을 발행하고, 요청이 있을 때 결과 큐를 읽어 로컬에 저장합니다. 파일 본문은 CLI와 Agent가 S3를 통해 주고받습니다. [전체 배포·설치 절차](../README.md)도 참고하십시오.
 
-```
-yirang (CLI) ──REST──▶ RestAPI (Go) ──publish──▶ SQS ──▶ yirang-agent (C++, 상주)
-                          ▲                                      │
-                          └──────────── result queue ◀───────────┘
-```
+**기본 바인딩은 `127.0.0.1:8080`이며 인증 기능은 없습니다.** 루프백 외 주소를 지정하면 경고를 기록하고 해당 주소에서 요청을 받습니다. 신뢰하는 단일 사용자 PC에서만 사용하십시오. 같은 호스트의 다른 프로세스가 모든 기기에 명령을 발행할 수 있습니다. `Authorization` 헤더를 보내도 이 API는 토큰을 검사하지 않습니다.
 
-## 보안 모델 — 왜 인증이 없는가
+## 로컬 실행
 
-**이 서버는 개발자 본인의 머신에서 도는 로컬 인터페이스다.** 팀이 공유하는 서비스가 아니다.
-
-배포하는 개발자는 어차피 자기 머신에 AWS 자격증명을 두고 있어야 한다(S3 업로드·SQS 발행 모두 그 자격증명으로 나간다). 이 서버는 그 자격증명을 **감싸는 껍데기**이지 보호 장벽이 아니다. `127.0.0.1:8080`에 닿을 수 있는 사람은 이미 `~/.aws/credentials`도 읽을 수 있으므로, 그 앞에 토큰을 세워도 실질적으로 막는 것이 없다. 로컬 개발 서버·`docker.sock`·`aws configure`가 같은 전제를 쓴다.
-
-이 전제가 **실제로 성립하도록** 두 가지를 강제한다.
-
-| 강제 | 내용 |
-|------|------|
-| **기본 루프백 바인딩** | `BIND_ADDRESS` 기본값이 `127.0.0.1`이다. 노출은 명시적 선택이어야 하며, 루프백이 아니면 기동 시 경고를 남긴다 |
-| **`Content-Type: application/json` 필수** | 무인증 로컬 API는 개발자가 방문한 악성 웹페이지의 cross-origin 폼 POST에 노출된다. JSON을 요구하면 브라우저가 preflight를 강제하고, 폼 POST(`text/plain`·`urlencoded`·`multipart`)는 preflight를 받지 못해 브라우저 단계에서 막힌다. 위반은 415 |
-
-### 이 전제가 깨지는 경우 — 그때는 인증이 필요하다
-
-- **`BIND_ADDRESS=0.0.0.0`으로 띄울 때.** 사무실·카페 WiFi의 누구나 `POST /api/v1/commands`로 `clean_old_version`을 플릿 전체에 쏠 수 있다. 이 명령은 각 키오스크의 `version_root` 하위를 전부 삭제한다.
-- **Docker에서 `-p 8080:8080`으로 게시할 때.** 이 형식은 컨테이너 포트를 **호스트의 모든 인터페이스**에 연다. 반드시 `-p 127.0.0.1:8080:8080`을 쓴다.
-- **팀이 공유하는 서버에 올릴 때.** 그 순간 "자격증명을 이미 가진 사람만 닿는다"가 거짓이 되므로 R-028(인증)이 선행되어야 한다.
-
-무인증은 **로컬 단일 사용자 도구라는 전제 위에서만** 유효한 선택이다. 전제가 바뀌면 결론도 바뀐다.
-
-## 요구 사항
-
-- Go 1.23+ (`net/http.ServeMux`의 메서드 패턴 라우팅을 씁니다)
-- SQS (AWS 또는 LocalStack 등 호환 엔드포인트)
-
-외부 의존은 `aws-sdk-go-v2` 하나입니다. HTTP 계층은 표준 라이브러리만 씁니다.
-
-## 실행
+저장소 루트에서 시작합니다. Go 버전은 [go.mod](go.mod)를 따릅니다. 아래 명령은 전용 로컬 스택의 테스트 계정을 사용합니다. `run_scenarios.sh`와 동시에 같은 큐를 사용하지 마십시오.
 
 ```bash
-cd RestAPI
-
-export DEVICE_QUEUES='[
-  {"name":"kiosk-001","url":"https://sqs.ap-northeast-2.amazonaws.com/123456789012/yirang-kiosk-001","group":"kiosk"},
-  {"name":"kiosk-002","url":"https://sqs.ap-northeast-2.amazonaws.com/123456789012/yirang-kiosk-002","group":"kiosk"}
-]'
-export AWS_REGION=ap-northeast-2
-export RESULT_QUEUE_URL=https://sqs.ap-northeast-2.amazonaws.com/123456789012/yirang-results
-
-go run ./cmd/api
+export COMPOSE_PROJECT_NAME="yr-api-$(id -u)-$$"
+./tests/e2e/stack.sh up
+exports=$(./tests/e2e/stack.sh env) && eval "$exports"
+export AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
+export AWS_EC2_METADATA_DISABLED=true AWS_ENDPOINT_URL="$YIRANG_E2E_SQS_ENDPOINT"
+export RESULT_QUEUE_URL="$YIRANG_E2E_QUEUE_RESULTS"
+export DEVICE_QUEUES="$(jq -cn --arg url "$YIRANG_E2E_QUEUE_PC001" \
+  '[{name:"pc-001",group:"kiosk",url:$url}]')"
+mkdir -p build/out
+export RESULT_HISTORY_PATH="$PWD/build/$COMPOSE_PROJECT_NAME-results.json"
+(cd RestAPI && go build -o ../build/out/yirang-api ./cmd/api)
+./build/out/yirang-api
 ```
 
-LocalStack을 쓸 때는 `AWS_ENDPOINT_URL=http://localhost:4566`을 추가합니다.
+다른 터미널에서 `curl -fsS http://127.0.0.1:8080/readyz`와 `curl -fsS http://127.0.0.1:8080/api/v1/commands`로 확인하십시오. `readyz`는 등록 큐 수와 결과 큐 지정 여부를 보여 줍니다. 실제 명령 수신에는 기기 Agent가 필요합니다. 시험이 끝나면 서버를 Ctrl+C로 종료하고 시작했던 셸에서 `./tests/e2e/stack.sh down`으로 전용 스택을 정리하십시오.
 
-## 설정 (환경변수)
+## 환경변수
 
-| 변수 | 기본값 | 설명 |
-|------|--------|------|
-| `DEVICE_QUEUES` | **필수** | `[{"name","url","group"}]` JSON 배열. 이름·URL 중복은 기동 거부 |
-| `BIND_ADDRESS` | `127.0.0.1` | 수신 인터페이스. **기본은 로컬 전용**이며 `0.0.0.0`은 명시적 노출 선택이다(위 보안 모델 참조) |
-| `PORT` | `8080` | HTTP 수신 포트 |
+| 변수 | 기본값 | 동작 |
+|---|---|---|
+| `BIND_ADDRESS`, `PORT` | `127.0.0.1`, `8080` | 수신 주소와 1~65535 사이의 포트 |
+| `DEVICE_QUEUES` | 필수 | 하나 이상의 기기를 담은 JSON 배열 |
 | `AWS_REGION` | `us-east-1` | SQS 리전 |
-| `AWS_ENDPOINT_URL` | (없음) | LocalStack 등 대체 엔드포인트 |
-| `RESULT_QUEUE_URL` | (없음) | 결과 큐. 없으면 `GET /api/v1/results`가 `NO_RESULT_QUEUE` |
-| `RESULT_BATCH_SIZE` | `10` | 결과 조회 1회당 수신 개수 (SQS 상한 10) |
-| `RESULT_WAIT_SECONDS` | `1` | 결과 큐 long-poll 대기. 이 시간만큼 클라이언트가 대기하므로 짧게 둡니다 |
-| `REQUEST_TIMEOUT_SECONDS` | `20` | 핸들러 처리 예산. 초과 시 `TIMEOUT`(504) |
-| `READ_TIMEOUT_SECONDS` | `15` | |
-| `WRITE_TIMEOUT_SECONDS` | `30` | |
-| `SHUTDOWN_TIMEOUT_SECONDS` | `10` | graceful shutdown 대기 |
-| `LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` |
+| `AWS_ENDPOINT_URL` | 미지정 | SQS 호환 서비스 주소. AWS 사용 시 생략합니다. |
+| `RESULT_QUEUE_URL` | 미지정 | 공유 결과 큐. 기기 큐와 같은 URL을 거부합니다. |
+| `RESULT_HISTORY_PATH` | 사용자 설정 디렉터리 아래 `yirang-rollout/results-<해시>.json` | 해시는 엔드포인트와 결과 큐 URL로 계산합니다. |
+| `RESULT_BATCH_SIZE` | `10` | 한 번에 수신할 최대 보고 수. 1~10입니다. |
+| `RESULT_WAIT_SECONDS` | `1` | 결과 큐 대기 시간. 0~20초입니다. |
+| `READ_TIMEOUT_SECONDS`, `WRITE_TIMEOUT_SECONDS` | `15`, `30` | HTTP 읽기와 쓰기 제한 시간 |
+| `REQUEST_TIMEOUT_SECONDS` | `20` | 요청 처리 시한. 큐 대기와 네트워크 재시도를 고려하십시오. |
+| `SHUTDOWN_TIMEOUT_SECONDS` | `10` | SIGTERM·SIGINT 이후 진행 중인 요청의 종료를 기다리는 시간 |
+| `LOG_LEVEL` | `INFO` | `slog` 로그 수준. 표준 출력에 JSON으로 기록합니다. |
 
-숫자 변수에 숫자가 아닌 값이 오면 **기본값으로 넘어가지 않고 기동에 실패**합니다. 오타가 운영 중에 드러나지 않게 하기 위해서입니다.
+`DEVICE_QUEUES`의 `name`과 `url`은 각각 필수이고 중복할 수 없습니다. `group`은 선택입니다. 기기 목록을 변경한 뒤 서버를 재시작하십시오. 운영 예시의 URL과 `sender_id`는 모두 자리표시자입니다.
 
-AWS 자격증명은 SDK 기본 체인(환경변수·프로파일·인스턴스 역할)을 따릅니다.
+```json
+[
+  {
+    "name": "kiosk-seoul-001",
+    "group": "kiosk",
+    "url": "https://sqs.ap-northeast-2.amazonaws.com/000000000000/yirang-kiosk-001",
+    "sender_id": "AROAEXAMPLEDEVICE01"
+  }
+]
+```
 
-## 엔드포인트
+운영에서는 기기별 IAM 역할과 `sender_id`를 지정하십시오. 이 옵션은 모든 기기에 서로 다른 ID를 넣거나 전체를 생략해야 합니다. SQS가 제공한 [SenderId 시스템 속성](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_ReceiveMessage.html)에서 `:세션명`을 뗀 값과 보고의 `device_id`를 함께 대조합니다. `name`은 기기의 `device_id`와 같아야 합니다. 역할 변경 시 이전 발신자의 저장된 보고도 조회에서 제외될 수 있습니다. 검증을 끄면 호환 스택을 사용할 수 있으며 발신자와 기기의 대응을 보장하지 않습니다.
 
-| 메서드 | 경로 | 설명 |
-|--------|------|------|
-| `GET` | `/healthz` | liveness |
-| `GET` | `/readyz` | readiness — 등록 큐 개수·결과 큐 설정 여부 (SQS를 호출하지 않음) |
-| `POST` | `/api/v1/deployments` | 릴리스 배포 요청 → `download_version` 발행 |
-| `POST` | `/api/v1/commands` | 임의 명령 발행 (5종) |
-| `GET` | `/api/v1/commands` | Agent가 처리하는 명령 목록 |
-| `GET` | `/api/v1/results` | 결과 큐를 drain해 디바이스 보고 반환 |
+## HTTP 계약
 
-응답은 404·405를 포함해 **모두** `{"success": bool, "data"|"error": ...}` 봉투입니다.
+| 경로 | 성공 | 용도 |
+|---|---|---|
+| `GET /healthz` | 200 | 서버 생존 확인 |
+| `GET /readyz` | 200 | 등록된 기기 큐 수와 결과 큐 설정 여부 |
+| `GET /api/v1/commands` | 200 | 지원 명령 이름 8개 |
+| `POST /api/v1/deployments` | 202 | 준비된 파일 목록을 `download_version`으로 발행 |
+| `POST /api/v1/commands` | 202 | 명령별 `payload`를 검증하고 발행 |
+| `GET /api/v1/results` | 200 | 새 결과 수집 또는 이미 수집한 기록 조회 |
 
-### `POST /api/v1/deployments`
+POST에는 `Content-Type: application/json`과 JSON 객체 하나가 필요합니다. 문자 인코딩 등의 미디어 타입 매개변수는 허용합니다. 요청 본문과 최종 직렬화한 큐 봉투는 각각 1MiB 이내여야 하며, 봉투를 포함한 객체·배열 중첩 한도는 32단계입니다. [SQS 메시지 제한](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html)보다 작게 설정한 큐라면 해당 큐의 상한도 적용됩니다.
+
+`group`을 생략하거나 빈 문자열을 주면 모든 등록 큐가 대상입니다. 명시적인 `null`, 문자열 이외 타입과 NUL 문자를 거부합니다. 두 POST 경로 모두 최상위 필드 이름이 대소문자만 다르거나 중복되면 400을 반환합니다. Agent는 봉투의 `target_group`을 자체 설정과 다시 대조합니다.
+
+### 다운로드 요청
+
+CLI가 S3에 파일과 매니페스트를 게시하고 파일마다 임시 URL을 발급합니다. 아래는 구조 설명용 예시이며 URL과 서명은 실제로 사용할 수 없습니다.
 
 ```json
 {
-  "release_id": "rel_20260809_120000",
+  "release_id": "release_001",
+  "request_id": "publish-001",
   "group": "kiosk",
   "artifacts": [
-    { "install_path": "bin/app", "sha256": "<64 hex>", "size_bytes": 10485760 }
+    {
+      "install_path": "app.exe",
+      "size_bytes": 3,
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "download_url": "https://example-bucket.s3.ap-northeast-2.amazonaws.com/releases/release_001/app.exe?X-Amz-Date=20261225T000000Z&X-Amz-Expires=3600&X-Amz-Signature=EXAMPLE"
+    }
   ]
 }
 ```
 
-`group`이 비어 있으면 등록된 전체 큐로 브로드캐스트합니다. 응답은 `202 Accepted`이며(큐가 받았을 뿐 디바이스는 아직 적용 전), 큐별 발행 결과가 설정 순서 그대로 `deliveries`에 담깁니다.
+- `release_id`는 예약 이름을 제외한 단일 디렉터리 이름입니다. 파일 목록은 비어 있을 수 없습니다. `install_path`는 `/`로 구분한 릴리스 내부 경로입니다. 절대 경로, 상위 이동, Windows 예약 이름, 대소문자가 다른 중복 경로와 파일·폴더 충돌을 거부합니다.
+- `sha256`은 64자리 16진수입니다. `size_bytes`는 선택입니다. API는 HTTP(S) URL의 구조와 서명 관련 쿼리 필드를 검사합니다. Agent가 저장소 출처와 객체 경로, 유효 기간과 파일 해시를 확인하고 S3가 서명을 검증합니다.
+- 다운로드가 성공한 기기만 적용하십시오. `POST /api/v1/deployments`만으로 실행 중인 서비스를 중단하지 않습니다.
 
-```json
-{
-  "success": true,
-  "data": {
-    "command": "download_version",
-    "targeted": 2,
-    "published": 1,
-    "deliveries": [
-      { "queue": "kiosk-001", "queue_url": "...", "message_id": "..." },
-      { "queue": "kiosk-002", "queue_url": "...", "error": "..." }
-    ]
-  }
-}
+### 명령 요청
+
+```bash
+curl -fsS -H 'Content-Type: application/json' \
+  -d '{"command":"current_status","group":"kiosk","payload":{"request_id":"probe-01"}}' \
+  http://127.0.0.1:8080/api/v1/commands
 ```
 
-한 큐가 실패해도 나머지는 발행되고, 실패한 큐가 응답에 그대로 남습니다. 일부 큐에만 발행된 경우에도 HTTP 상태는 202이므로 호출자는 `published`와 `targeted`를 확인해야 합니다. CLI는 이 부분 실패를 표시하고 종료 코드 1을 반환합니다.
+| `command` | `payload` 필드 |
+|---|---|
+| `download_version` | `release_id`와 배포 요청과 같은 `artifacts` |
+| `apply_version`, `rollback_version` | `release_id` |
+| `update_configuration` | 활성 릴리스의 상대 `path`와 JSON 객체 `values`. `null`·배열·스칼라를 `values`로 사용할 수 없습니다. |
+| `current_status`, `restart_service`, `clean_old_version`, `reboot_device` | 추가 필드가 필요하지 않습니다. 빈 객체를 사용할 수 있습니다. |
 
-요청은 Agent가 거부할 것을 미리 거부합니다 — `install_path`의 `..`·절대 경로·역슬래시, `release_id`의 경로 구분자, 64자 hex가 아닌 `sha256`. 규칙은 `Artifact/ArtifactKey.cpp`의 `make_object_key`를 그대로 옮긴 것입니다. 대문자 해시는 소문자로 정규화해 발행합니다(Agent가 소문자 다이제스트와 비교합니다).
+파괴적 명령의 대화형 확인은 CLI에서 수행합니다. API를 직접 호출하면 별도 확인 없이 발행되므로 대상과 명령을 확인하십시오.
 
-### `POST /api/v1/commands`
+`request_id`는 배포 요청에서는 최상위, 명령 요청에서는 `payload`에 넣습니다. 명령의 `payload` 안에서는 `request_id`를 소문자로 한 번만 지정합니다. 생략 시 상태 변경 명령에 서버가 생성합니다. 직접 지정하면 ASCII 영문·숫자·밑줄·하이픈 1~96자여야 합니다. 전송 결과가 불확실한 요청을 재시도할 때만 같은 ID와 같은 본문을 사용하십시오. Agent의 중복 방지는 최초 처리부터 15일간 유효하고, `latest`는 120일간 수집한 이력에서 중복을 구분합니다. 15일이 지난 뒤에도 새 작업, 새 서명 URL, 변경한 값에는 항상 새 ID를 사용하십시오. `current_status`는 매번 새 상태를 읽습니다.
 
-```json
-{ "command": "current_status", "group": "kiosk", "payload": {} }
+발행에 성공하면 `success: true`와 `data`가 반환됩니다. `data`에는 `command`, `targeted`, `published`, `deliveries`가 들어갑니다. 요청 ID가 있으면 `request_id`, 배포 요청이면 `release_id`도 포함됩니다. 대상별로 `queue`, `queue_url`과 성공 시 `message_id`, 실패 시 `error`가 있습니다. **하나 이상의 큐가 받으면 202입니다.** 부분 실패는 `published < targeted`로 판정하고 각 기기의 최종 성공 여부는 결과 큐에서 확인하십시오.
+
+### 결과와 이력
+
+```bash
+curl -fsS 'http://127.0.0.1:8080/api/v1/results'
+curl -fsS 'http://127.0.0.1:8080/api/v1/results?view=latest'
+curl -fsS 'http://127.0.0.1:8080/api/v1/results?view=history&device_id=pc-001&limit=25&offset=0'
 ```
 
-지원 명령: `download_version` · `apply_version` · `current_status` · `clean_old_version` · `rollback_version`.
+- 쿼리가 없으면 실제 큐를 읽고 저장을 마친 뒤 수신 확인합니다. 저장이 실패하면 수신 확인을 보류합니다. 보고의 `success`는 필수 불리언입니다. `false`도 유효하며, 누락·`null`을 비롯한 잘못된 보고와 신원 불일치는 `skipped`에 포함하고 소비합니다. 재전달된 결과는 SQS 메시지 ID로 중복을 제거합니다.
+- `view=latest`는 기기별 최신 보고를, `view=history`는 수집한 보고를 최신순으로 반환합니다. 이 두 요청은 큐를 읽지 않습니다. 쿼리가 있으면 `view`가 필요하며 `device_id`, `limit`(1~1000, 기본 100), `offset`(0 이상)을 함께 사용할 수 있습니다. `more`가 참이면 반환된 수만큼 `offset`을 늘립니다.
+- `data.count`와 `data.reports`를 확인하십시오. 빈 결과는 `.data.reports[]?`로 안전하게 순회할 수 있습니다. 각 보고는 `received_at`, 선택적인 `request_id`, `device_id`, `group`, `command`, `success`, `detail`을 포함합니다. 상태 조회의 `detail`은 JSON 문자열입니다.
+- `latest`는 같은 기기·명령·요청 ID의 지연된 중복 결과가 성공을 덮어쓰지 않게 합니다. 이전 실패 뒤에 성공한 결과는 반영합니다. 같은 ID로 상태를 여러 번 조회하면 가장 최근에 수집한 상태가 표시됩니다.
+- 단일 서버 프로세스가 이력 파일 하나를 관리합니다. 수집 이후 120일이 지난 기록은 수집·조회 시 정리합니다. 환경별 경로와 파일 접근 권한을 분리하고, 파일 이동·백업 전에 서버를 중지하십시오.
 
-`payload`는 손대지 않고 그대로 전달합니다(재직렬화하면 큰 정수가 부동소수점으로 뭉개집니다). `apply_version`·`rollback_version`은 Agent가 `payload.release_id`를 읽으므로 없으면 400입니다.
+### 오류 처리
 
-### `GET /api/v1/results`
+```json
+{"success":false,"error":{"code":"BAD_REQUEST","message":"..."}}
+```
 
-결과 큐에서 보고를 읽고 삭제하여 반환합니다. `HEAD`를 포함한 GET 이외의 메서드는 405와 `Allow: GET`으로 거부하며 결과 큐를 소비하지 않습니다.
-
-### 요청 본문 규칙
-
-- `Content-Type: application/json` 필수 (`UNSUPPORTED_MEDIA_TYPE`)
-- 후행 공백을 포함한 전체 본문이 최대 1 MiB (`REQUEST_TOO_LARGE`)
-- **모르는 필드는 거부**합니다. `install_path`를 `installpath`로 잘못 쓰면 조용히 무시되는 대신 400이 됩니다
-- 하나의 JSON 문서 뒤에는 공백만 허용합니다. 추가 문서·닫는 괄호·잘못된 문자는 거부합니다
-
-### 오류 코드
-
-| 코드 | 상태 | 의미 |
-|------|------|------|
-| `BAD_REQUEST` | 400 | 본문 파싱 실패, 모르는 필드, 필수 필드 누락, 경로/해시 규칙 위반 |
-| `UNSUPPORTED_COMMAND` | 400 | Agent에 해당 핸들러가 없음 |
-| `UNSUPPORTED_MEDIA_TYPE` | 415 | `Content-Type`이 `application/json`이 아님 |
-| `REQUEST_TOO_LARGE` | 413 | 본문이 1 MiB 초과 |
-| `NO_TARGETS` | 404 | 지정 `group`에 해당하는 큐가 없음 |
-| `NO_RESULT_QUEUE` | 503 | `RESULT_QUEUE_URL` 미설정 |
-| `TIMEOUT` | 504 | 처리 예산 초과 |
-| `INTERNAL` | 500 | 그 외. **원인은 로그에만 남고 응답에는 나가지 않습니다** |
-| `NOT_FOUND` / `METHOD_NOT_ALLOWED` | 404 / 405 | 라우팅 실패 (405는 `Allow` 헤더 포함) |
+| HTTP | 대표 코드 | 확인할 항목 |
+|---|---|---|
+| 400 | `BAD_REQUEST`, `UNSUPPORTED_COMMAND` | JSON 형식, 그룹, ID, 중첩 깊이와 명령별 필드 |
+| 404 | `NO_TARGETS` | 그룹과 등록 목록 |
+| 405 | `METHOD_NOT_ALLOWED` | 허용된 메서드. `results`는 GET만 수락합니다. |
+| 413 | `REQUEST_TOO_LARGE` | 원본 본문과 이스케이프를 포함한 최종 봉투 크기 |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` | `Content-Type` |
+| 499, 504 | `CLIENT_CLOSED`, `TIMEOUT` | 클라이언트 종료와 처리 시한 |
+| 500 | `INTERNAL` | 서버 기록, 이력 파일 쓰기 권한, 큐 연결 상태 |
+| 502, 503 | `PUBLISH_FAILED`, `NO_RESULT_QUEUE` | 모든 대상 발행 실패 또는 결과 수집용 큐 미지정 |
 
 ## 검증
 
 ```bash
+cd RestAPI
 gofmt -l .
 go vet ./...
 go build ./...
-go test -race ./...     # 최상위 Test 함수 53개 (서브테스트 포함)
+go test -race -count=1 ./...
 ```
 
-## 구조
-
-```
-RestAPI/
-├── cmd/api/              # 진입점 — 설정 로드, 의존성 조립, graceful shutdown
-└── internal/
-    ├── config/           # 환경변수 로딩·검증, group → 큐 조회
-    ├── apierr/           # 오류 클래스 (코드 + HTTP 상태 + 로그 전용 cause)
-    ├── models/           # Agent와 공유하는 메시지 봉투·명령 상수
-    ├── service/          # 요청 검증, 병렬 fanout 발행, 결과 수집     ← 규칙은 전부 여기
-    ├── rest/             # 라우팅·미들웨어·JSON 인코딩              ← 규칙 없음
-    └── queue/            # SQS Send/Receive/Delete                ← 정책 없음
-```
-
-계층은 `rest → service → queue` 단방향입니다. 인터페이스는 **쓰는 쪽**이 선언합니다 — `service`가 필요한 `Publisher`/`Receiver`를, `rest`가 필요한 서비스 모양을 각자 정의하므로, 하위 계층을 바꿔도 상위가 따라 바뀌지 않습니다.
-
-`internal/models/message.go`의 봉투와 명령 상수는 C++ `YirangAgent/AgentMessage.h`와 짝을 이룹니다. 한쪽을 바꾸면 반드시 다른 쪽도 함께 바꿔야 합니다.
-
-봉투는 `{command, payload, target_group, reply_queue_url}`이며 뒤 두 필드는 `omitempty`입니다. 요청의 `group`이 그대로 `target_group`에 실리고, Agent는 값이 있을 때만 자기 `group`과 대조해 불일치를 거부합니다(오배달 방어). 그룹 없이 전체 발행하면 필드가 빠지므로 모든 기기가 처리합니다.
-
-## 설계 메모
-
-- **`Receive`는 삭제하지 않습니다.** 수신 직후 건별로 삭제하면 중간에 삭제가 실패했을 때 이미 읽은 메시지까지 잃습니다. 수신 → 디코딩 → 배치 삭제 순서이고, 삭제 실패는 로그만 남깁니다(at-least-once — 잃는 것보다 중복이 낫습니다).
-- **fanout은 최대 8개 동시**입니다. 수백 대 플릿에 순차 발행하면 요청 하나가 왕복 지연 × N이 되고, 무제한 병렬은 커넥션을 그만큼 엽니다.
-- **`readyz`는 SQS를 호출하지 않습니다.** 프로브는 수 초마다 도는데 큐 장애는 발행 응답의 `deliveries`에서 큐 단위로 이미 드러납니다.
-
-## 미구현
-
-- **인증 (R-028)** — 무인증은 로컬 전용 사용을 전제로 한 **의도된 선택**입니다(위 보안 모델). 공유 서버에 올리거나 루프백 밖으로 노출하려면 먼저 구현해야 합니다.
-- **결과 영속화 (R-027)** — `GET /api/v1/results`는 큐를 drain해 그 시점의 메시지만 돌려주며, 디바이스별 최근 상태를 축적하지 않습니다.
-- **멱등 키 (R-026)** — 요청 단위 중복 제거 키가 봉투에 없습니다. Agent 측 계약(R-005)과 함께 확정해야 합니다.
+일반 Go 검증에 AWS 자격증명은 필요하지 않습니다. [계약 데이터](../tests/contract.json)는 C++와 Go가 함께 사용합니다. [통신 시험](../tests/e2e/transport.py)은 로컬 API와 Agent 실행 파일로 일시 오류 재시도, 처리 중인 요청의 종료와 제한 시간 초과를 확인합니다.

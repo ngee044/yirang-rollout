@@ -1,6 +1,7 @@
 #include "Commands.h"
 
 #include "ArtifactKey.h"
+#include "CommandNames.h"
 #include "Logger.h"
 #include "ReleaseManifest.h"
 
@@ -48,12 +49,24 @@ namespace DeployCli
 					return std::unexpected(std::format("cannot locate temporary directory: {}", error.message()));
 				}
 
+#ifdef _WIN32
+				auto unique = Release::ReleaseManifest::make_release_id(std::chrono::system_clock::now());
+				if (!unique)
+				{
+					return std::unexpected(unique.error());
+				}
+				const auto pattern = root / ("yirang-manifest-" + *unique);
+				if (!std::filesystem::create_directory(pattern, error))
+				{
+					return std::unexpected(std::format("cannot create temporary manifest directory: {}", error.message()));
+				}
+#else
 				auto pattern = (root / "yirang-manifest-XXXXXX").string();
 				if (::mkdtemp(pattern.data()) == nullptr)
 				{
 					return std::unexpected(std::format("cannot create temporary manifest directory: {}", std::strerror(errno)));
 				}
-
+#endif
 				directory_ = pattern;
 				return {};
 			}
@@ -64,17 +77,11 @@ namespace DeployCli
 			std::filesystem::path directory_;
 		};
 
-		const std::vector<std::string> agent_commands{ "download_version", "apply_version",		   "current_status",  "clean_old_version",
-													   "rollback_version", "update_configuration", "restart_service", "reboot_device" };
+		namespace Names = Contract::Commands;
 
-		auto is_agent_command(const std::string& name) -> bool { return std::find(agent_commands.begin(), agent_commands.end(), name) != agent_commands.end(); }
+		auto is_agent_command(const std::string& name) -> bool { return std::ranges::find(Names::kAll, name) != Names::kAll.end(); }
 
-		const std::vector<std::string> destructive_commands{ "clean_old_version", "reboot_device" };
-
-		auto is_destructive_command(const std::string& name) -> bool
-		{
-			return std::find(destructive_commands.begin(), destructive_commands.end(), name) != destructive_commands.end();
-		}
+		auto is_destructive_command(const std::string& name) -> bool { return std::ranges::find(Names::kDestructive, name) != Names::kDestructive.end(); }
 
 		auto scope_of(const std::string& group) -> std::string
 		{
@@ -106,6 +113,30 @@ namespace DeployCli
 			return parsed.as_object();
 		}
 
+		auto display_text(std::string_view text) -> std::string
+		{
+			std::string output;
+			output.reserve(text.size());
+			for (size_t index = 0; index < text.size(); ++index)
+			{
+				const auto ch = static_cast<unsigned char>(text[index]);
+				if (ch < 32 || ch == 127)
+				{
+					output += std::format("\\u{:04x}", ch);
+				}
+				else if (ch == 0xc2 && index + 1 < text.size() && static_cast<unsigned char>(text[index + 1]) >= 0x80
+						 && static_cast<unsigned char>(text[index + 1]) <= 0x9f)
+				{
+					output += std::format("\\u{:04x}", static_cast<unsigned char>(text[++index]));
+				}
+				else
+				{
+					output.push_back(text[index]);
+				}
+			}
+			return output;
+		}
+
 		auto text_of(const boost::json::object& object, const char* key) -> std::string
 		{
 			if (!object.contains(key))
@@ -116,7 +147,7 @@ namespace DeployCli
 			const auto& value = object.at(key);
 			if (value.is_string())
 			{
-				return value.as_string().c_str();
+				return display_text(value.as_string());
 			}
 
 			return boost::json::serialize(value);
@@ -132,7 +163,7 @@ namespace DeployCli
 				return std::format("{} {} — {}", status_code, text_of(error, "code"), text_of(error, "message"));
 			}
 
-			return std::format("{} — {}", status_code, body);
+			return std::format("{} — {}", status_code, display_text(body));
 		}
 
 		auto validate_publication(const std::string& body) -> std::expected<void, std::string>
@@ -190,12 +221,23 @@ namespace DeployCli
 			return {};
 		}
 
-		auto download_payload(const Release::Manifest& manifest) -> boost::json::object
+		auto download_payload(const Release::Manifest& manifest, Artifact::IArtifactStore& store) -> std::expected<boost::json::object, std::string>
 		{
 			boost::json::array artifacts;
 			for (const auto& entry : manifest.artifacts)
 			{
+				auto key = Artifact::make_object_key(manifest.release_id, entry.install_path);
+				if (!key)
+				{
+					return std::unexpected(key.error());
+				}
+				auto url = store.presign(*key);
+				if (!url || url->empty())
+				{
+					return std::unexpected(std::format("cannot sign download for '{}'", *key));
+				}
 				boost::json::object element;
+				element["download_url"] = *url;
 				element["install_path"] = entry.install_path;
 				element["sha256"] = entry.sha256;
 				element["size_bytes"] = entry.size_bytes;
@@ -213,7 +255,7 @@ namespace DeployCli
 					   std::shared_ptr<Artifact::IArtifactStore> store,
 					   std::shared_ptr<RestClient> client,
 					   std::shared_ptr<Confirmation> confirmation)
-		: configurations_(configurations), store_(std::move(store)), client_(std::move(client)), confirmation_(std::move(confirmation)), handlers_(), last_output_()
+		: configurations_(configurations), store_(std::move(store)), client_(std::move(client)), confirmation_(std::move(confirmation)), handlers_()
 	{
 		handlers_.insert({ "deploy", std::bind(&Commands::deploy, this, std::placeholders::_1) });
 		handlers_.insert({ "command", std::bind(&Commands::command, this, std::placeholders::_1) });
@@ -233,8 +275,6 @@ namespace DeployCli
 		return registered;
 	}
 
-	auto Commands::last_output(void) const -> std::string { return last_output_; }
-
 	auto Commands::run(const std::string& name, const std::vector<std::string>& arguments) -> std::expected<void, std::string>
 	{
 		auto iter = handlers_.find(name);
@@ -248,12 +288,15 @@ namespace DeployCli
 
 	auto Commands::deploy(const std::vector<std::string>& arguments) -> std::expected<void, std::string>
 	{
-		(void)arguments;
-
 		auto ready = configurations_.validate_for_deploy();
 		if (!ready)
 		{
 			return std::unexpected(ready.error());
+		}
+
+		if (!arguments.empty())
+		{
+			return std::unexpected("deploy does not accept positional arguments");
 		}
 
 		if (store_ == nullptr)
@@ -277,16 +320,22 @@ namespace DeployCli
 
 		Logger::handle().write(LogTypes::Information, std::format("release '{}' — {} file(s) to upload", release_id, manifest.value().artifacts.size()));
 
+		Logger::handle().write(LogTypes::Information,
+							   boost::json::serialize(boost::json::object{ { "component", "yirang" }, { "release_id", release_id }, { "stage", "upload" } }));
 		auto uploaded = upload_release(manifest.value());
 		if (!uploaded)
 		{
 			return std::unexpected(uploaded.error());
 		}
 
-		auto request = download_payload(manifest.value());
-		request["group"] = configurations_.target_group();
+		auto request = download_payload(*manifest, *store_);
+		if (!request)
+		{
+			return std::unexpected(request.error());
+		}
+		(*request)["group"] = configurations_.target_group();
 
-		auto response = client_->post("/api/v1/deployments", boost::json::serialize(request));
+		auto response = client_->post("/api/v1/deployments", boost::json::serialize(*request));
 		if (!response)
 		{
 			return std::unexpected(response.error());
@@ -297,7 +346,20 @@ namespace DeployCli
 			return std::unexpected(std::format("deployment request rejected: {}", failure_reason(response.value().status_code, response.value().body)));
 		}
 
-		present(std::format("deployed {}", release_id), response.value().body);
+		if (configurations_.output_format() == "json")
+		{
+			auto object = parse_object(response->body);
+			if (!object || !object->contains("data") || !object->at("data").is_object())
+			{
+				return std::unexpected("invalid deployment response: data is required");
+			}
+			object->at("data").as_object()["release_id"] = release_id;
+			emit(boost::json::serialize(*object));
+		}
+		else
+		{
+			present(std::format("deployed {}", release_id), response->body);
+		}
 
 		return validate_publication(response.value().body);
 	}
@@ -312,13 +374,13 @@ namespace DeployCli
 
 		if (arguments.empty())
 		{
-			return std::unexpected(std::format("command name is required (one of {})", boost::json::serialize(boost::json::value_from(agent_commands))));
+			return std::unexpected(std::format("command name is required (one of {})", boost::json::serialize(boost::json::value_from(Names::kAll))));
 		}
 
 		const auto& name = arguments.front();
 		if (!is_agent_command(name))
 		{
-			return std::unexpected(std::format("'{}' is not an agent command (one of {})", name, boost::json::serialize(boost::json::value_from(agent_commands))));
+			return std::unexpected(std::format("'{}' is not an agent command (one of {})", name, boost::json::serialize(boost::json::value_from(Names::kAll))));
 		}
 
 		if (is_destructive_command(name))
@@ -345,7 +407,7 @@ namespace DeployCli
 		}
 
 		boost::json::object payload;
-		if (name == "download_version")
+		if (name == Names::kDownloadVersion)
 		{
 			if (arguments.size() != 2)
 			{
@@ -357,11 +419,16 @@ namespace DeployCli
 			{
 				return std::unexpected(manifest.error());
 			}
-			payload = download_payload(manifest.value());
+			auto signed_payload = download_payload(*manifest, *store_);
+			if (!signed_payload)
+			{
+				return std::unexpected(signed_payload.error());
+			}
+			payload = std::move(*signed_payload);
 		}
-		else if (name == "update_configuration")
+		else if (name == Names::kUpdateConfiguration)
 		{
-			if (arguments.size() < 2)
+			if (arguments.size() != 2)
 			{
 				return std::unexpected("update_configuration requires a configuration path relative to the release directory (yirang command update_configuration "
 									   "config/app.json --config_values '{\"key\":1}')");
@@ -379,12 +446,30 @@ namespace DeployCli
 				return std::unexpected(parsed.error());
 			}
 
+			auto valid = Storage::validate_relative_path(arguments.at(1), "path");
+			if (!valid)
+			{
+				return valid;
+			}
 			payload["path"] = arguments.at(1);
 			payload["values"] = parsed.value();
 		}
-		else if (arguments.size() > 1)
+		else if (name == Names::kApplyVersion || name == Names::kRollbackVersion)
 		{
+			if (arguments.size() != 2)
+			{
+				return std::unexpected(std::format("{} requires a release_id", name));
+			}
+			auto valid = Artifact::validate_release_id(arguments.at(1));
+			if (!valid)
+			{
+				return valid;
+			}
 			payload["release_id"] = arguments.at(1);
+		}
+		else if (arguments.size() != 1)
+		{
+			return std::unexpected(std::format("{} does not accept arguments", name));
 		}
 
 		boost::json::object request;
@@ -410,15 +495,31 @@ namespace DeployCli
 
 	auto Commands::results(const std::vector<std::string>& arguments) -> std::expected<void, std::string>
 	{
-		(void)arguments;
-
 		auto ready = configurations_.validate_required();
 		if (!ready)
 		{
 			return std::unexpected(ready.error());
 		}
 
-		auto response = client_->get("/api/v1/results");
+		std::string path = "/api/v1/results";
+		if (!arguments.empty())
+		{
+			if (arguments.size() > 2 || (arguments.front() != "latest" && arguments.front() != "history"))
+			{
+				return std::unexpected("usage: yirang results [latest|history [offset]]");
+			}
+			path += "?view=" + arguments.front();
+			if (arguments.size() == 2)
+			{
+				const auto& offset = arguments.back();
+				if (offset.empty() || offset.find_first_not_of("0123456789") != std::string::npos)
+				{
+					return std::unexpected("offset must be a non-negative integer");
+				}
+				path += "&offset=" + offset;
+			}
+		}
+		auto response = client_->get(path);
 		if (!response)
 		{
 			return std::unexpected(response.error());
@@ -528,14 +629,6 @@ namespace DeployCli
 		{
 			return std::unexpected("downloaded manifest artifacts must not be empty");
 		}
-		for (const auto& entry : manifest->artifacts)
-		{
-			auto key = Artifact::make_object_key(release_id, entry.install_path);
-			if (!key)
-			{
-				return std::unexpected(key.error());
-			}
-		}
 
 		return manifest;
 	}
@@ -552,7 +645,7 @@ namespace DeployCli
 		auto object = parse_object(json_body);
 		if (!object)
 		{
-			emit(json_body);
+			emit(display_text(json_body));
 
 			return;
 		}
@@ -562,7 +655,7 @@ namespace DeployCli
 		const auto& root = object.value();
 		if (!root.contains("data") || !root.at("data").is_object())
 		{
-			emit(json_body);
+			emit(display_text(json_body));
 
 			return;
 		}
@@ -572,6 +665,10 @@ namespace DeployCli
 		if (data.contains("deliveries") && data.at("deliveries").is_array())
 		{
 			rendered += std::format("  command   {}\n", text_of(data, "command"));
+			if (data.contains("request_id"))
+			{
+				rendered += std::format("  request_id {}\n", text_of(data, "request_id"));
+			}
 			rendered += std::format("  targeted  {}\n", text_of(data, "targeted"));
 			rendered += std::format("  published {}\n", text_of(data, "published"));
 
@@ -607,8 +704,13 @@ namespace DeployCli
 				const auto report = element.as_object();
 				const auto success = report.contains("success") && report.at("success").is_bool() && report.at("success").as_bool();
 
-				rendered += std::format("  {:<7} {:<20} {:<18} {}\n", success ? "ok" : "FAILED", text_of(report, "device_id"), text_of(report, "command"),
-										text_of(report, "detail"));
+				rendered += std::format("  {:<7} {:<20} {:<18} {} {}\n", success ? "ok" : "FAILED", text_of(report, "device_id"), text_of(report, "command"),
+										text_of(report, "received_at"), text_of(report, "detail"));
+			}
+
+			if (text_of(data, "more") == "true")
+			{
+				rendered += "  More records available. Increase the offset by 100 to see the next page.\n";
 			}
 
 			emit(rendered);
@@ -616,13 +718,11 @@ namespace DeployCli
 			return;
 		}
 
-		emit(json_body);
+		emit(display_text(json_body));
 	}
 
 	auto Commands::emit(const std::string& text) -> void
 	{
-		last_output_ = text;
-
 		std::cout << text;
 		if (!text.empty() && text.back() != '\n')
 		{

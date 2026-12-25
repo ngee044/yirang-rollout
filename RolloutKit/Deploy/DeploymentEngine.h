@@ -7,6 +7,7 @@
 #include "IProcessSupervisor.h"
 #include "ReleaseInstaller.h"
 
+#include <deque>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -22,9 +23,11 @@ namespace Deploy
 						 const ServiceSpec& service,
 						 const Health::HealthCheckSpec& health);
 
-		auto apply(const std::string& release_id, const std::string& source_directory) -> std::expected<void, std::string>;
+		auto apply(const std::string& release_id, const std::string& source_directory, const std::string& request_id = {}) -> std::expected<void, std::string>;
 
-		auto rollback_to(const std::string& release_id) -> std::expected<void, std::string>;
+		auto rollback_to(const std::string& release_id, const std::string& request_id = {}) -> std::expected<void, std::string>;
+
+		auto confirm_redelivery(const std::string& release_id, const std::string& request_id) -> std::expected<void, std::string>;
 
 		auto start_active(void) -> std::expected<void, std::string>;
 
@@ -35,15 +38,19 @@ namespace Deploy
 		auto stop(void) -> std::expected<void, std::string>;
 
 		auto running(void) -> bool;
+		auto watchdog(std::chrono::steady_clock::time_point now) -> std::expected<std::string, std::string>;
 
 		auto last_detail(void) const -> std::string;
 
 	private:
+		auto switch_release(const std::string& release_id, const std::optional<std::string>& source, const std::string& request_id) -> std::expected<void, std::string>;
 		auto validate_service_executable(void) const -> std::expected<void, std::string>;
 		auto launch(const std::string& release_id) -> std::expected<void, std::string>;
+		auto complete_activation(const std::string& release_id, bool restoring = false) -> std::expected<void, std::string>;
 		auto await_ready(void) -> std::expected<void, std::string>;
 		auto make_probe(void) -> std::shared_ptr<Health::IHealthProbe>;
 
+		auto restore_previous(void) -> std::expected<std::string, std::string>;
 		auto recover(const std::string& reason) -> std::expected<void, std::string>;
 
 		auto resume(const std::string& release_id) -> std::expected<void, std::string>;
@@ -63,5 +70,8 @@ namespace Deploy
 		std::optional<Process::ProcessHandle> handle_;
 
 		std::string last_detail_;
+		std::deque<std::chrono::steady_clock::time_point> restarts_;
+		bool restart_pending_{ false };
+		bool watchdog_reverted_{ false };
 	};
 }

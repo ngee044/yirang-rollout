@@ -3,6 +3,7 @@ package models
 import (
 	"encoding/json"
 	"slices"
+	"time"
 )
 
 type AgentMessage struct {
@@ -42,6 +43,7 @@ func SupportedCommands() []string { return slices.Clone(supportedCommands) }
 func IsSupportedCommand(command string) bool { return slices.Contains(supportedCommands, command) }
 
 type Artifact struct {
+	DownloadURL string `json:"download_url"`
 	InstallPath string `json:"install_path"`
 	SHA256      string `json:"sha256"`
 	SizeBytes   uint64 `json:"size_bytes,omitempty"`
@@ -62,9 +64,11 @@ type ConfigurationPayload struct {
 }
 
 type Report struct {
-	DeviceID string `json:"device_id"`
-	Group    string `json:"group"`
-	Command  string `json:"command"`
-	Success  bool   `json:"success"`
-	Detail   string `json:"detail"`
+	ReceivedAt time.Time `json:"received_at,omitzero"`
+	RequestID  string    `json:"request_id,omitempty"`
+	DeviceID   string    `json:"device_id"`
+	Group      string    `json:"group"`
+	Command    string    `json:"command"`
+	Success    bool      `json:"success"`
+	Detail     string    `json:"detail"`
 }

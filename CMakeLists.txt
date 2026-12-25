@@ -11,17 +11,25 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-project(${PROGRAM_NAME} VERSION 0.1.0.0 LANGUAGES CXX)
+project(${PROGRAM_NAME} VERSION 0.1.0 LANGUAGES CXX)
+set(YIRANG_VERSION "${PROJECT_VERSION}")
+
+if (MSVC AND VCPKG_TARGET_TRIPLET MATCHES "-static$")
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 option(BUILD_TESTS "Build unit tests (gtest)" ON)
 
-if (MSVC)
+if (WIN32)
     add_compile_definitions(
         _WIN32_WINNT=0x0A00
         WIN32_LEAN_AND_MEAN
         NOMINMAX
         _CRT_SECURE_NO_WARNINGS
     )
+endif()
+
+if (MSVC)
     add_compile_options(/utf-8 /MP /W3 /permissive-)
 else()
     add_compile_options(-Wall -Wextra -Wno-unused-parameter)
@@ -43,6 +51,7 @@ set(BUILD_SAMPLES OFF CACHE BOOL "Build samples")
 
 set(BUILD_AWS_LIB ON CACHE BOOL "Build aws library" FORCE)
 add_subdirectory(.cpptoolkit)
+include(scripts/CppToolkitCompat.cmake)
 
 add_subdirectory(RolloutKit)
 add_subdirectory(YirangAgent)
@@ -51,4 +60,29 @@ add_subdirectory(DeployCLI)
 if (BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if (MINGW AND VCPKG_TARGET_TRIPLET MATCHES "-static$")
+    target_link_options(YirangAgent PRIVATE -static)
+    target_link_options(DeployCLI PRIVATE -static)
+endif()
+
+include(packaging/Notices.cmake)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32)
+    include(packaging/Agent.cmake)
+endif()
+
+if (WIN32)
+    set(application_manifest "${CMAKE_CURRENT_SOURCE_DIR}/scripts/utf8.manifest")
+    if (MINGW)
+        enable_language(RC)
+        file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/utf8.rc" CONTENT "1 24 \"${application_manifest}\"\n")
+        set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/utf8.rc" PROPERTIES OBJECT_DEPENDS "${application_manifest}")
+        set(application_manifest "${CMAKE_CURRENT_BINARY_DIR}/utf8.rc")
+    endif()
+    foreach(app IN ITEMS DeployCLI YirangAgent ProcessFixture ${PROGRAM_NAME}Test)
+        if (TARGET ${app})
+            target_sources(${app} PRIVATE "${application_manifest}")
+        endif()
+    endforeach()
 endif()

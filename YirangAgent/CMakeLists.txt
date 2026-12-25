@@ -1,21 +1,23 @@
 set(EXECUTABLE_NAME YirangAgent)
 
-project(${EXECUTABLE_NAME} VERSION 0.1.0 LANGUAGES CXX)
+project(${EXECUTABLE_NAME} VERSION ${YIRANG_VERSION} LANGUAGES CXX)
 
 set(CORE_LIBRARY_NAME YirangAgentCore)
 
 set(CORE_HEADER_FILES
     Configurations.h
+    CommandJournal.h
     AgentMessage.h
     AgentService.h
-    StoragePaths.h
+    AgentStorage.h
 )
 
 set(CORE_SOURCE_FILES
     Configurations.cpp
+    CommandJournal.cpp
     AgentMessage.cpp
     AgentService.cpp
-    StoragePaths.cpp
+    AgentStorage.cpp
 )
 
 add_library(${CORE_LIBRARY_NAME} STATIC ${CORE_SOURCE_FILES} ${CORE_HEADER_FILES})
@@ -24,11 +26,15 @@ target_include_directories(${CORE_LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DI
 
 find_package(Boost REQUIRED COMPONENTS json)
 
-target_link_libraries(${CORE_LIBRARY_NAME} PUBLIC Utilities Boost::json Artifact Release Messaging Deploy)
+target_link_libraries(${CORE_LIBRARY_NAME} PUBLIC Contract Storage Utilities Boost::json Artifact Release Messaging Deploy)
 
 set(SOURCE_FILES
     main.cpp
 )
+
+if (WIN32)
+    list(APPEND SOURCE_FILES WindowsService.cpp WindowsService.h)
+endif()
 
 add_executable(${EXECUTABLE_NAME} ${SOURCE_FILES})
 

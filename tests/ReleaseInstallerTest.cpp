@@ -1,10 +1,13 @@
 #include <gtest/gtest.h>
 
+#include "TemporaryDirectory.h"
+#include "FileSync.h"
+#include "ReleasePath.h"
+
 #include "ReleaseInstaller.h"
 
 #include <filesystem>
 #include <fstream>
-#include <random>
 #include <string>
 #include <thread>
 
@@ -12,46 +15,25 @@ using namespace Install;
 
 namespace
 {
-	class TemporaryTree
+	class TemporaryTree : public TestSupport::TemporaryDirectory
 	{
 	public:
-		TemporaryTree(void)
-		{
-			static int sequence = 0;
-			static const auto token = std::to_string(std::random_device{}());
-
-			root_ = std::filesystem::temp_directory_path() / ("yirang-install-test-" + token + "-" + std::to_string(++sequence));
-			std::filesystem::create_directories(root_ / "cache");
-			std::filesystem::create_directories(root_ / "service");
-		}
-
-		~TemporaryTree(void)
-		{
-			std::error_code ignored;
-			std::filesystem::remove_all(root_, ignored);
-		}
-
-		TemporaryTree(const TemporaryTree&) = delete;
-		auto operator=(const TemporaryTree&) -> TemporaryTree& = delete;
-
-		auto service_root(void) const -> std::string { return (root_ / "service").string(); }
+		TemporaryTree(void) { std::filesystem::create_directories(root() / "service"); }
+		auto service_root(void) const -> std::string { return (root() / "service").string(); }
 
 		auto stage(const std::string& release_id, const std::string& relative, const std::string& content) const -> std::string
 		{
-			const auto path = root_ / "cache" / release_id / relative;
+			const auto path = root() / "cache" / release_id / relative;
 			std::filesystem::create_directories(path.parent_path());
 
 			std::ofstream stream(path, std::ios::binary);
 			stream << content;
 			stream.close();
 
-			return (root_ / "cache" / release_id).string();
+			return (root() / "cache" / release_id).string();
 		}
 
-		auto cache_directory(const std::string& release_id) const -> std::string { return (root_ / "cache" / release_id).string(); }
-
-	private:
-		std::filesystem::path root_;
+		auto cache_directory(const std::string& release_id) const -> std::string { return (root() / "cache" / release_id).string(); }
 	};
 
 	auto make_installer(const TemporaryTree& tree, int keep = 2) -> ReleaseInstaller
@@ -74,29 +56,7 @@ namespace
 		return std::filesystem::path(installer.release_directory(release_id)).parent_path() / (".retired-" + release_id);
 	}
 
-	auto deletion_is_enforced(void) -> bool
-	{
-		static const auto token = std::to_string(std::random_device{}());
-
-		const auto probe = std::filesystem::temp_directory_path() / ("yirang-install-perm-probe-" + token);
-
-		std::error_code ignored;
-		std::filesystem::remove_all(probe, ignored);
-		std::filesystem::create_directories(probe);
-
-		std::ofstream(probe / "locked.txt") << "locked";
-		std::filesystem::permissions(probe, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec, ignored);
-
-		std::error_code error;
-		std::filesystem::remove(probe / "locked.txt", error);
-
-		const bool enforced = static_cast<bool>(error);
-
-		std::filesystem::permissions(probe, std::filesystem::perms::owner_all, std::filesystem::perm_options::add, ignored);
-		std::filesystem::remove_all(probe, ignored);
-
-		return enforced;
-	}
+	using TestSupport::deletion_is_enforced;
 }
 
 TEST(ReleaseInstallerTest, InstallPlacesEveryFileUnderTheReleaseDirectory)
@@ -341,7 +301,7 @@ TEST(ReleaseInstallerTest, ReinstallReplacesAReleaseWhoseFilesCannotBeDeleted)
 
 	for (const auto& entry : std::filesystem::directory_iterator(target.parent_path()))
 	{
-		if (entry.path().filename().string().rfind(".retired-", 0) == 0)
+		if (Storage::is_internal_name(entry.path().filename().string()))
 		{
 			std::filesystem::permissions(entry.path(), std::filesystem::perms::owner_all, std::filesystem::perm_options::add, ignored);
 		}
@@ -480,4 +440,108 @@ TEST(ReleaseInstallerTest, InstallRejectsInternalDirectoryNamesAsReleaseId)
 		ASSERT_FALSE(installed.has_value()) << release_id;
 		EXPECT_NE(installed.error().find("internal name"), std::string::npos) << installed.error();
 	}
+}
+
+TEST(ReleaseInstallerTest, StartupRestoresTheOnlyActiveAndPreviousCopiesAndDropsIncompleteStaging)
+{
+	TemporaryTree tree;
+	auto installer = make_installer(tree);
+	for (const auto* id : { "v1", "v2" })
+	{
+		tree.stage(id, "app.exe", id);
+		ASSERT_TRUE(installer.install(id, tree.cache_directory(id)).has_value());
+		ASSERT_TRUE(installer.activate(id).has_value());
+	}
+	const auto link = tree.path("service/current");
+	const auto links_supported = std::filesystem::is_symlink(link);
+	if (links_supported)
+	{
+		ASSERT_TRUE(std::filesystem::remove(link));
+		ASSERT_TRUE(TestSupport::create_test_link(installer.release_directory("v1"), link));
+	}
+	for (const auto* id : { "v1", "v2" })
+	{
+		std::filesystem::rename(installer.release_directory(id), retired_directory(installer, id));
+	}
+	const auto root = retired_directory(installer, "v2").parent_path();
+	std::filesystem::create_directories(root / ".staging-other");
+	std::filesystem::create_directories(root / ".retired-discard.123");
+	ASSERT_TRUE(installer.recover_interrupted().has_value());
+	ASSERT_TRUE(installer.recover_interrupted().has_value());
+	EXPECT_FALSE(std::filesystem::exists(root / ".staging-other"));
+	EXPECT_FALSE(std::filesystem::exists(root / ".retired-discard.123"));
+	for (const auto* id : { "v1", "v2" })
+	{
+		EXPECT_EQ(read_file((root / id / "app.exe").string()), id);
+	}
+	if (links_supported)
+	{
+		EXPECT_TRUE(std::filesystem::equivalent(link, root / "v2"));
+		tree.write("service/state.json", R"({"active":"","updated_at":"2026-12-25T00:00:00Z"})");
+		ASSERT_TRUE(installer.recover_interrupted().has_value());
+		EXPECT_FALSE(std::filesystem::is_symlink(link));
+	}
+}
+
+TEST(ReleaseInstallerTest, RefusesSymbolicLinksInDownloadedFiles)
+{
+	TemporaryTree tree;
+	auto installer = make_installer(tree);
+	tree.stage("v1", "app.exe", "payload");
+	const auto cache = std::filesystem::path(tree.cache_directory("v1"));
+	if (!TestSupport::create_test_link(cache / "app.exe", cache / "alias"))
+	{
+		GTEST_SKIP() << "this filesystem or account cannot create symbolic links";
+	}
+	EXPECT_FALSE(installer.install("v1", cache.string()).has_value());
+	EXPECT_FALSE(std::filesystem::exists(installer.release_directory("v1")));
+}
+
+TEST(ReleaseInstallerTest, VerifiesEveryStagedFileBeforeReplacingTheInstalledRelease)
+{
+	TemporaryTree tree;
+	InstallOptions options;
+	options.service_root = tree.service_root();
+	options.require_verified_download = true;
+	ReleaseInstaller installer(options);
+	auto cache = tree.stage("v1", "bin/app", "abc");
+	EXPECT_FALSE(installer.install("v1", cache).has_value());
+	tree.write("cache/v1/.yirang-checksums.json", R"({"bin/app":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"})");
+	auto initial = installer.install("v1", cache);
+	ASSERT_TRUE(initial.has_value()) << initial.error();
+	EXPECT_TRUE(installer.matches_download("v1", cache).value_or(false));
+	EXPECT_EQ(tree.read("service/releases/v1/.yirang-checksums.json"), tree.read("cache/v1/.yirang-checksums.json"));
+	tree.stage("v1", "other", "unexpected");
+	EXPECT_FALSE(installer.install("v1", cache).has_value());
+	std::filesystem::remove(tree.path("cache/v1/other"));
+	tree.stage("v1", "bin/app", "bad");
+	EXPECT_FALSE(installer.install("v1", cache).has_value());
+	std::filesystem::remove(tree.path("cache/v1/bin/app"));
+	EXPECT_FALSE(installer.install("v1", cache).has_value());
+	EXPECT_EQ(tree.read("service/releases/v1/bin/app"), "abc");
+	tree.write("service/releases/v1/bin/app", "modified");
+	EXPECT_FALSE(installer.matches_download("v1", cache).value_or(true));
+}
+
+TEST(ReleaseInstallerTest, SyncRequiresACompleteStagingTree)
+{
+	TemporaryTree tree;
+	const auto staging = tree.root() / "cache";
+	EXPECT_FALSE(Storage::sync_tree(staging));
+	const auto path = tree.write("cache/bin/nested/app", "content");
+	EXPECT_FALSE(Storage::sync_tree(path));
+	ASSERT_TRUE(Storage::sync_tree(staging));
+	EXPECT_EQ(read_file(path), "content");
+}
+
+TEST(ReleaseInstallerTest, SyncRefusesLinksAddedInsideStaging)
+{
+	TemporaryTree tree;
+	const auto path = tree.write("cache/bin/nested/app", "content");
+	if (!TestSupport::create_test_link(path, tree.root() / "cache" / "bin" / "alias"))
+	{
+		GTEST_SKIP() << "symbolic links are not available";
+	}
+	EXPECT_FALSE(Storage::sync_tree(tree.root() / "cache"));
+	EXPECT_EQ(read_file(path), "content");
 }

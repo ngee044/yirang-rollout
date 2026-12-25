@@ -1,0 +1,29 @@
+[Unit]
+Description=Yirang Rollout kiosk deployment agent
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/yirang-agent/agent.json
+
+[Service]
+Type=simple
+User=yirang-agent
+Group=yirang-agent
+WorkingDirectory=/var/lib/yirang-agent
+EnvironmentFile=-/etc/yirang-agent/environment
+ExecStart=/usr/bin/yirang-agent --config_path /etc/yirang-agent/agent.json
+Restart=on-abnormal
+RestartSec=5
+KillMode=process
+TimeoutStopSec=120
+StateDirectory=yirang-agent
+StateDirectoryMode=0750
+LogsDirectory=yirang-agent
+LogsDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

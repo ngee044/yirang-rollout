@@ -1,0 +1,108 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Yirang Rollout standard command or result queue with a private dead-letter queue
+Parameters:
+  QueueName:
+    Type: String
+    AllowedPattern: '[a-zA-Z0-9_-]{1,76}'
+  SenderRoleArns:
+    Type: CommaDelimitedList
+    AllowedPattern: 'arn:[a-z0-9-]+:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+'
+  ReceiverRoleArn:
+    Type: String
+    AllowedPattern: 'arn:[a-z0-9-]+:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+'
+Resources:
+  DeadLetters:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      QueueName: !Sub '${QueueName}-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      RedriveAllowPolicy:
+        redrivePermission: byQueue
+        sourceQueueArns:
+          - !Sub 'arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${QueueName}'
+  Queue:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      QueueName: !Ref QueueName
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 345600
+      VisibilityTimeout: 300
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetters.Arn
+        maxReceiveCount: 5
+  Access:
+    Type: AWS::SQS::QueuePolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Queues: [!Ref Queue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTLS
+            Effect: Deny
+            Principal: '*'
+            Action: sqs:*
+            Resource: !GetAtt Queue.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+          - Sid: AllowSenders
+            Effect: Allow
+            Principal:
+              AWS: !Ref SenderRoleArns
+            Action: sqs:SendMessage
+            Resource: !GetAtt Queue.Arn
+          - Sid: DenyOtherSenders
+            Effect: Deny
+            Principal: '*'
+            Action: sqs:SendMessage
+            Resource: !GetAtt Queue.Arn
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn: !Ref SenderRoleArns
+          - Sid: AllowReceiver
+            Effect: Allow
+            Principal:
+              AWS: !Ref ReceiverRoleArn
+            Action: [sqs:ReceiveMessage, sqs:DeleteMessage]
+            Resource: !GetAtt Queue.Arn
+          - Sid: DenyOtherReceivers
+            Effect: Deny
+            Principal: '*'
+            Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:ChangeMessageVisibility]
+            Resource: !GetAtt Queue.Arn
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn: !Ref ReceiverRoleArn
+  DeadLetterAccess:
+    Type: AWS::SQS::QueuePolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Queues: [!Ref DeadLetters]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTLS
+            Effect: Deny
+            Principal: '*'
+            Action: sqs:*
+            Resource: !GetAtt DeadLetters.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+Outputs:
+  QueueURL:
+    Value: !Ref Queue
+  QueueARN:
+    Value: !GetAtt Queue.Arn
+  DeadLetterQueueURL:
+    Value: !Ref DeadLetters
+  DeadLetterQueueARN:
+    Value: !GetAtt DeadLetters.Arn

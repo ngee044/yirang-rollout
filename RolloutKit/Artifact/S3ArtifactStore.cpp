@@ -2,12 +2,10 @@
 
 #include "AWSS3Client.h"
 
-#include <aws/core/Aws.h>
-#include <aws/core/client/ClientConfiguration.h>
+#include "AwsConfiguration.h"
 
 #include <filesystem>
 #include <format>
-#include <mutex>
 
 using namespace AWSService;
 
@@ -15,43 +13,9 @@ namespace Artifact
 {
 	namespace
 	{
-		class AwsRuntime
-		{
-		public:
-			AwsRuntime(void) { Aws::InitAPI(options_); }
-			~AwsRuntime(void) { Aws::ShutdownAPI(options_); }
-
-		private:
-			Aws::SDKOptions options_;
-		};
-
-		auto ensure_runtime(void) -> void
-		{
-			static AwsRuntime runtime;
-			(void)runtime;
-		}
-
-		auto make_configuration(const StoreOptions& options) -> Aws::Client::ClientConfiguration
-		{
-			Aws::Client::ClientConfiguration configuration;
-			configuration.region = options.region.c_str();
-
-			if (!options.endpoint.empty())
-			{
-				configuration.endpointOverride = options.endpoint.c_str();
-			}
-
-			if (options.allow_insecure_tls)
-			{
-				configuration.verifySSL = false;
-			}
-
-			return configuration;
-		}
-
 		auto make_client(const StoreOptions& options) -> std::unique_ptr<AWSS3Client>
 		{
-			const auto configuration = make_configuration(options);
+			const auto configuration = AwsRuntime::configuration(options.region, options.endpoint, options.allow_insecure_tls);
 
 			const bool use_virtual_addressing = options.endpoint.empty();
 
@@ -65,11 +29,7 @@ namespace Artifact
 		}
 	}
 
-	S3ArtifactStore::S3ArtifactStore(const StoreOptions& options) : options_(options)
-	{
-		ensure_runtime();
-		client_ = make_client(options_);
-	}
+	S3ArtifactStore::S3ArtifactStore(const StoreOptions& options) : options_(options) { client_ = make_client(options_); }
 
 	S3ArtifactStore::~S3ArtifactStore(void) = default;
 
