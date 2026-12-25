@@ -20,6 +20,7 @@ namespace Release
 
 		static auto make_release_id(const std::chrono::system_clock::time_point& when) -> std::expected<std::string, std::string>;
 
+		static auto text_sha256(const std::string& text) -> std::expected<std::string, std::string>;
 		static auto file_sha256(const std::string& path) -> std::expected<std::string, std::string>;
 	};
 }

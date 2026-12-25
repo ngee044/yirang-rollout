@@ -1,15 +1,21 @@
 #include "AgentService.h"
-#include "StoragePaths.h"
+#include "CommandJournal.h"
+#include "AgentStorage.h"
 
 #include "ArtifactKey.h"
+#include "DirectorySwap.h"
+#include "FileSync.h"
+#include "JsonFile.h"
 #include "Logger.h"
 #include "ReleaseManifest.h"
 
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <format>
@@ -27,7 +33,7 @@ namespace YirangAgent
 				return std::unexpected(std::format("payload field '{}' is missing or not a string", key));
 			}
 
-			return std::string(object.at(key).as_string().c_str());
+			return std::string(object.at(key).as_string());
 		}
 
 		auto parse_object(const std::string& payload) -> std::expected<boost::json::object, std::string>
@@ -45,35 +51,6 @@ namespace YirangAgent
 			if (!parsed.is_object())
 			{
 				return std::unexpected("payload is not a JSON object");
-			}
-
-			return parsed.as_object();
-		}
-
-		auto read_json_object(const std::string& path) -> std::expected<boost::json::object, std::string>
-		{
-			std::ifstream source(path, std::ios::in | std::ios::binary);
-			if (!source.is_open())
-			{
-				return std::unexpected(std::format("cannot open '{}'", path));
-			}
-
-			std::ostringstream buffer;
-			buffer << source.rdbuf();
-
-			boost::json::value parsed;
-			try
-			{
-				parsed = boost::json::parse(buffer.str());
-			}
-			catch (const std::exception& exception)
-			{
-				return std::unexpected(std::format("cannot parse '{}': {}", path, exception.what()));
-			}
-
-			if (!parsed.is_object())
-			{
-				return std::unexpected(std::format("'{}' is not a JSON object", path));
 			}
 
 			return parsed.as_object();
@@ -106,42 +83,19 @@ namespace YirangAgent
 			return changed;
 		}
 
-		auto write_json_object(const std::string& path, const boost::json::object& document) -> std::expected<void, std::string>
+		auto request_identifier(const boost::json::object& object) -> std::expected<std::string, std::string>
 		{
-			const auto temporary = path + ".tmp";
-
+			if (!object.contains("request_id"))
 			{
-				std::ofstream sink(temporary, std::ios::out | std::ios::binary | std::ios::trunc);
-				if (!sink.is_open())
-				{
-					return std::unexpected(std::format("cannot open '{}' for writing", temporary));
-				}
-
-				sink << boost::json::serialize(document);
-				sink.flush();
-
-				if (!sink.good())
-				{
-					sink.close();
-
-					std::error_code ignored;
-					std::filesystem::remove(temporary, ignored);
-
-					return std::unexpected(std::format("cannot write '{}'", temporary));
-				}
+				return std::string{};
 			}
-
-			std::error_code error;
-			std::filesystem::rename(temporary, path, error);
-			if (error)
+			auto id = read_string(object, "request_id");
+			if (!id || id->empty() || id->size() > 96
+				|| !std::ranges::all_of(*id, [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'; }))
 			{
-				std::error_code ignored;
-				std::filesystem::remove(temporary, ignored);
-
-				return std::unexpected(std::format("cannot replace '{}': {}", path, error.message()));
+				return std::unexpected("invalid request_id");
 			}
-
-			return {};
+			return id;
 		}
 
 		auto validated_release_id(const boost::json::object& object) -> std::expected<std::string, std::string>
@@ -188,8 +142,14 @@ namespace YirangAgent
 		};
 	}
 
+	auto log_stage(std::string_view stage, const std::string& release_id) -> void
+	{
+		const auto data = boost::json::object{ { "component", "yirang-agent" }, { "release_id", release_id }, { "stage", std::string(stage) } };
+		Logger::handle().write(LogTypes::Information, boost::json::serialize(data));
+	}
+
 	AgentService::AgentService(const AgentOptions& options,
-							   std::shared_ptr<Artifact::IArtifactStore> store,
+							   std::shared_ptr<Artifact::IDownloadSource> store,
 							   std::shared_ptr<Messaging::IMessagePublisher> publisher,
 							   std::shared_ptr<Deploy::DeploymentEngine> engine,
 							   std::shared_ptr<Process::ISystemControl> system)
@@ -227,7 +187,29 @@ namespace YirangAgent
 		return names;
 	}
 
-	auto AgentService::last_report(void) const -> std::string { return last_report_; }
+	auto AgentService::last_report(void) const -> std::string
+	{
+		std::scoped_lock guard(command_mutex_);
+		return last_report_;
+	}
+
+	auto AgentService::watchdog(void) -> void
+	{
+		std::unique_lock guard(command_mutex_, std::try_to_lock);
+		if (!guard || !engine_)
+		{
+			return;
+		}
+		auto result = engine_->watchdog(std::chrono::steady_clock::now());
+		if (!result)
+		{
+			Logger::handle().write(LogTypes::Error, std::format("stage=watchdog {}", result.error()));
+		}
+		else if (!result->empty())
+		{
+			Logger::handle().write(LogTypes::Warning, std::format("stage=watchdog {}", *result));
+		}
+	}
 
 	auto AgentService::permanent(const std::string& reason) -> std::unexpected<std::string>
 	{
@@ -257,6 +239,7 @@ namespace YirangAgent
 
 	auto AgentService::handle(const std::string& raw_message) -> std::expected<void, std::string>
 	{
+		std::scoped_lock guard(command_mutex_);
 		auto parsed = parse_agent_message(raw_message);
 		if (!parsed)
 		{
@@ -268,13 +251,21 @@ namespace YirangAgent
 		}
 
 		const auto& message = parsed.value();
+		const auto payload = parse_object(message.payload);
+		if (!payload)
+		{
+			report(message.command, message.reply_queue_url, std::unexpected(payload.error()));
+			forget_failure();
+			return {};
+		}
+		const auto request_id = request_identifier(*payload);
 
 		if (!message.target_group.empty() && message.target_group != options_.group)
 		{
 			const auto reason = std::format("command '{}' targets group '{}' but this device is in group '{}'", message.command, message.target_group, options_.group);
 
 			Logger::handle().write(LogTypes::Error, reason);
-			report(message.command, message.reply_queue_url, std::expected<void, std::string>(std::unexpect, reason));
+			report(message.command, message.reply_queue_url, std::unexpected(reason), request_id.value_or(""));
 			forget_failure();
 
 			return {};
@@ -284,7 +275,7 @@ namespace YirangAgent
 		if (iter == messages_.end())
 		{
 			Logger::handle().write(LogTypes::Error, std::format("command is not found: {}", message.command));
-			report(message.command, message.reply_queue_url, std::expected<void, std::string>(std::unexpect, std::format("command is not found: {}", message.command)));
+			report(message.command, message.reply_queue_url, std::unexpected(std::format("command is not found: {}", message.command)), request_id.value_or(""));
 			forget_failure();
 
 			return {};
@@ -292,8 +283,8 @@ namespace YirangAgent
 
 		failure_is_permanent_ = false;
 
-		auto outcome = iter->second(message.payload);
-		report(message.command, message.reply_queue_url, outcome);
+		auto outcome = request_id ? execute(message, *payload, *request_id) : std::expected<void, std::string>(permanent(request_id.error()));
+		report(message.command, message.reply_queue_url, outcome, request_id.value_or(""));
 
 		if (outcome)
 		{
@@ -322,19 +313,98 @@ namespace YirangAgent
 		return outcome;
 	}
 
-	auto AgentService::report(const std::string& command, const std::string& reply_queue_url, const std::expected<void, std::string>& outcome) -> void
+	auto AgentService::execute(const AgentMessage& message, const boost::json::object& payload, const std::string& request_id) -> std::expected<void, std::string>
 	{
-		const auto& destination = reply_queue_url.empty() ? options_.result_queue_url : reply_queue_url;
+		auto& handler = messages_.at(message.command);
+		if (request_id.empty() || message.command == Commands::kCurrentStatus)
+		{
+			return handler(payload);
+		}
 
-		if (publisher_ == nullptr || destination.empty())
+		CommandJournal journal(options_.service_root, options_.version_root);
+		auto previous = journal.begin(request_id, message.command, message.payload);
+		if (!previous)
+		{
+			return std::unexpected(previous.error());
+		}
+		if (*previous)
+		{
+			const auto& saved = **previous;
+			if (saved.success.value_or(false))
+			{
+				last_report_ = saved.detail;
+				return {};
+			}
+			if (saved.success.has_value() || (message.command != Commands::kApplyVersion && message.command != Commands::kRollbackVersion) || !engine_)
+			{
+				return permanent(saved.detail);
+			}
+		}
+
+		std::expected<void, std::string> outcome;
+		if (*previous)
+		{
+			auto target = validated_release_id(payload);
+			if (!target)
+			{
+				return permanent(target.error());
+			}
+			outcome = engine_->confirm_redelivery(*target, request_id);
+			if (outcome)
+			{
+				last_report_ = std::format("confirmed release '{}' after an interrupted command", *target);
+			}
+		}
+		else
+		{
+			outcome = handler(payload);
+		}
+		if (!outcome && message.command != Commands::kDownloadVersion)
+		{
+			failure_is_permanent_ = true;
+		}
+		if (!outcome && !failure_is_permanent_)
+		{
+			return outcome;
+		}
+		auto saved = journal.finish(request_id, outcome.has_value(), outcome ? last_report_ : outcome.error());
+		if (!saved)
+		{
+			failure_is_permanent_ = false;
+			return std::unexpected(std::format("cannot record command outcome: {}", saved.error()));
+		}
+		return outcome;
+	}
+
+	auto AgentService::report(const std::string& command,
+							  const std::string& reply_queue_url,
+							  const std::expected<void, std::string>& outcome,
+							  const std::string& request_id) -> void
+	{
+		const auto& destination = options_.result_queue_url.empty() ? reply_queue_url : options_.result_queue_url;
+
+		if (publisher_ == nullptr || destination.empty() || destination == options_.queue_url)
 		{
 			return;
 		}
 
+		if (options_.result_queue_url.empty() && !options_.queue_url.empty())
+		{
+			const auto slash = options_.queue_url.rfind('/');
+			if (slash == std::string::npos || !destination.starts_with(options_.queue_url.substr(0, slash + 1))
+				|| destination.find_first_of("/?#\\", slash + 1) != std::string::npos || destination.size() == slash + 1)
+			{
+				return;
+			}
+		}
 		boost::json::object body;
 		body["device_id"] = options_.device_id;
 		body["group"] = options_.group;
 		body["command"] = command;
+		if (!request_id.empty())
+		{
+			body["request_id"] = request_id;
+		}
 		body["success"] = outcome.has_value();
 		body["detail"] = outcome.has_value() ? last_report_ : outcome.error();
 
@@ -350,7 +420,7 @@ namespace YirangAgent
 		return (std::filesystem::path(options_.version_root) / release_id).string();
 	}
 
-	auto AgentService::download_version(const std::string& message) -> std::expected<void, std::string>
+	auto AgentService::download_version(const boost::json::object& object) -> std::expected<void, std::string>
 	{
 		if (store_ == nullptr)
 		{
@@ -362,47 +432,62 @@ namespace YirangAgent
 			return permanent("version_root is not configured");
 		}
 
-		auto object = parse_object(message);
-		if (!object)
-		{
-			return permanent(object.error());
-		}
-
-		auto release_id = validated_release_id(object.value());
+		auto release_id = validated_release_id(object);
 		if (!release_id)
 		{
 			return permanent(release_id.error());
 		}
 
-		if (!object.value().contains("artifacts") || !object.value().at("artifacts").is_array())
+		if (!object.contains("artifacts") || !object.at("artifacts").is_array())
 		{
 			return permanent("payload field 'artifacts' is missing or not an array");
 		}
 
-		if (object.value().at("artifacts").as_array().empty())
+		if (object.at("artifacts").as_array().empty())
 		{
 			return permanent("payload field 'artifacts' must not be empty");
 		}
 
-		const auto target = version_directory(release_id.value());
+		auto safe = validate_storage_paths(options_.version_root, options_.service_root);
+		if (!safe)
+		{
+			return permanent(safe.error());
+		}
+
+		auto spelling = Storage::validate_release_directory(options_.version_root, *release_id);
+		if (!spelling)
+		{
+			return permanent(spelling.error());
+		}
+
+		log_stage("download", *release_id);
+		const auto target = version_directory(*release_id);
+		const auto staging = version_directory(Storage::kStagingPrefix + *release_id);
 
 		std::error_code error;
-		std::filesystem::create_directories(target, error);
+		std::filesystem::remove_all(staging, error);
+		if (error)
+		{
+			return std::unexpected(std::format("cannot clear download staging directory: {}", error.message()));
+		}
+		std::filesystem::create_directories(staging, error);
 		if (error)
 		{
 			return std::unexpected(std::format("cannot create version directory '{}': {}", target, error.message()));
 		}
 
-		auto discard_on_failure = PartialDownloadGuard{ target };
+		auto discard_on_failure = PartialDownloadGuard{ staging };
+		std::set<std::string> paths;
+		boost::json::object checksums;
 
-		for (const auto& element : object.value().at("artifacts").as_array())
+		for (const auto& element : object.at("artifacts").as_array())
 		{
 			if (!element.is_object())
 			{
 				return permanent("artifact entry is not an object");
 			}
 
-			const auto entry = element.as_object();
+			const auto& entry = element.as_object();
 
 			auto install_path = read_string(entry, "install_path");
 			if (!install_path)
@@ -422,18 +507,37 @@ namespace YirangAgent
 				return permanent(key.error());
 			}
 
-			const auto destination = (std::filesystem::path(target) / install_path.value()).string();
-
-			auto downloaded = store_->download(key.value(), destination);
-			if (!downloaded)
+			const auto destination = (std::filesystem::path(staging) / *install_path).string();
+			if (auto claimed = Storage::claim_install_path(paths, *install_path); !claimed)
 			{
-				auto present = store_->exists(key.value());
-				if (present && !present.value())
-				{
-					return permanent(std::format("artifact '{}' does not exist in the store", key.value()));
-				}
+				return permanent(claimed.error());
+			}
+			if (std::filesystem::exists(destination, error))
+			{
+				return permanent(std::format("duplicate install_path '{}'", *install_path));
+			}
 
-				return std::unexpected(downloaded.error());
+			auto url = read_string(entry, "download_url");
+			if (!url || url->empty())
+			{
+				return permanent("artifact download_url is required");
+			}
+			for (int attempt = 0;; ++attempt)
+			{
+				auto downloaded = store_->download(*key, *url, destination);
+				if (downloaded)
+				{
+					break;
+				}
+				if (downloaded.error().permanent)
+				{
+					return permanent(downloaded.error().message);
+				}
+				if (attempt == 2)
+				{
+					return std::unexpected(downloaded.error().message);
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(100 << attempt));
 			}
 
 			auto actual = Release::ReleaseManifest::file_sha256(destination);
@@ -446,9 +550,25 @@ namespace YirangAgent
 			{
 				return permanent(std::format("sha256 mismatch for '{}': expected {}, got {}", install_path.value(), sha256.value(), actual.value()));
 			}
+			checksums[*install_path] = *actual;
 		}
 
+		auto indexed = Storage::write_json_object(std::filesystem::path(staging) / Storage::kChecksumsFile, checksums);
+		if (!indexed)
+		{
+			return indexed;
+		}
+		if (auto synced = Storage::sync_tree(staging); !synced)
+		{
+			return synced;
+		}
+		auto published = Storage::publish_directory(options_.version_root, *release_id);
+		if (!published)
+		{
+			return published;
+		}
 		discard_on_failure.keep();
+		log_stage("verified", *release_id);
 
 		last_report_ = std::format("downloaded release '{}' into '{}'", release_id.value(), target);
 		Logger::handle().write(LogTypes::Information, last_report_);
@@ -456,9 +576,9 @@ namespace YirangAgent
 		return {};
 	}
 
-	auto AgentService::clean_old_version(const std::string& message) -> std::expected<void, std::string>
+	auto AgentService::clean_old_version(const boost::json::object& object) -> std::expected<void, std::string>
 	{
-		(void)message;
+		(void)object;
 
 		if (options_.version_root.empty())
 		{
@@ -489,6 +609,15 @@ namespace YirangAgent
 		const std::filesystem::directory_iterator last;
 		while (entry != last)
 		{
+			if (entry->path().filename() == Storage::kAgentLockFile)
+			{
+				entry.increment(error);
+				if (error)
+				{
+					return std::unexpected(std::format("cannot walk '{}': {}", options_.version_root, error.message()));
+				}
+				continue;
+			}
 			std::error_code remove_error;
 			std::filesystem::remove_all(entry->path(), remove_error);
 			if (remove_error)
@@ -511,9 +640,9 @@ namespace YirangAgent
 		return {};
 	}
 
-	auto AgentService::current_status(const std::string& message) -> std::expected<void, std::string>
+	auto AgentService::current_status(const boost::json::object& object) -> std::expected<void, std::string>
 	{
-		(void)message;
+		(void)object;
 
 		std::error_code error;
 
@@ -553,7 +682,7 @@ namespace YirangAgent
 			const std::filesystem::directory_iterator last;
 			while (!walk_error && entry != last)
 			{
-				if (entry->is_directory(error))
+				if (entry->is_directory(error) && !Storage::is_internal_name(entry->path().filename().string()))
 				{
 					versions.push_back(boost::json::value(entry->path().filename().string()));
 				}
@@ -574,15 +703,9 @@ namespace YirangAgent
 		return {};
 	}
 
-	auto AgentService::apply_version(const std::string& message) -> std::expected<void, std::string>
+	auto AgentService::apply_version(const boost::json::object& object) -> std::expected<void, std::string>
 	{
-		auto object = parse_object(message);
-		if (!object)
-		{
-			return permanent(object.error());
-		}
-
-		auto release_id = validated_release_id(object.value());
+		auto release_id = validated_release_id(object);
 		if (!release_id)
 		{
 			return permanent(release_id.error());
@@ -593,15 +716,12 @@ namespace YirangAgent
 			return permanent("deployment engine is not configured (service_root or service.executable is missing)");
 		}
 
-		const auto source = version_directory(release_id.value());
-
-		std::error_code error;
-		if (!std::filesystem::is_directory(source, error))
+		auto spelling = Storage::validate_release_directory(options_.version_root, *release_id);
+		if (!spelling)
 		{
-			return permanent(std::format("version '{}' is not downloaded (expected '{}')", release_id.value(), source));
+			return permanent(spelling.error());
 		}
-
-		auto applied = engine_->apply(release_id.value(), source);
+		auto applied = engine_->apply(*release_id, version_directory(*release_id), request_identifier(object).value_or(""));
 		if (!applied)
 		{
 			return permanent(applied.error());
@@ -613,15 +733,9 @@ namespace YirangAgent
 		return {};
 	}
 
-	auto AgentService::rollback_version(const std::string& message) -> std::expected<void, std::string>
+	auto AgentService::rollback_version(const boost::json::object& object) -> std::expected<void, std::string>
 	{
-		auto object = parse_object(message);
-		if (!object)
-		{
-			return permanent(object.error());
-		}
-
-		auto release_id = validated_release_id(object.value());
+		auto release_id = validated_release_id(object);
 		if (!release_id)
 		{
 			return permanent(release_id.error());
@@ -632,7 +746,7 @@ namespace YirangAgent
 			return permanent("deployment engine is not configured (service_root or service.executable is missing)");
 		}
 
-		auto reverted = engine_->rollback_to(release_id.value());
+		auto reverted = engine_->rollback_to(*release_id, request_identifier(object).value_or(""));
 		if (!reverted)
 		{
 			return permanent(reverted.error());
@@ -644,27 +758,21 @@ namespace YirangAgent
 		return {};
 	}
 
-	auto AgentService::update_configuration(const std::string& message) -> std::expected<void, std::string>
+	auto AgentService::update_configuration(const boost::json::object& object) -> std::expected<void, std::string>
 	{
-		auto object = parse_object(message);
-		if (!object)
-		{
-			return permanent(object.error());
-		}
-
-		auto relative = read_string(object.value(), "path");
+		auto relative = read_string(object, "path");
 		if (!relative)
 		{
 			return permanent(relative.error());
 		}
 
-		auto allowed = Deploy::validate_release_relative_path(relative.value(), "path");
+		auto allowed = Storage::validate_relative_path(relative.value(), "path");
 		if (!allowed)
 		{
 			return permanent(allowed.error());
 		}
 
-		const auto* values = object.value().if_contains("values");
+		const auto* values = object.if_contains("values");
 		if (values == nullptr || !values->is_object())
 		{
 			return permanent("payload requires a 'values' object");
@@ -681,23 +789,21 @@ namespace YirangAgent
 			return permanent(release_root.error());
 		}
 
-		const auto target = std::filesystem::path(release_root.value()) / relative.value();
-
-		std::error_code error;
-		if (!std::filesystem::is_regular_file(target, error))
+		auto target = Storage::regular_file(*release_root, *relative);
+		if (!target)
 		{
-			return permanent(std::format("configuration '{}' is not a file in the active release", relative.value()));
+			return permanent(target.error());
 		}
 
-		auto document = read_json_object(target.string());
+		auto document = Storage::read_json_object(*target);
 		if (!document)
 		{
-			return permanent(document.error());
+			return permanent(document.error().message);
 		}
 
 		const auto changed = merge_object(document.value(), values->as_object());
 
-		auto written = write_json_object(target.string(), document.value());
+		auto written = Storage::write_json_object(*target, *document, Storage::TemporaryName::Unique);
 		if (!written)
 		{
 			return std::unexpected(written.error());
@@ -709,7 +815,7 @@ namespace YirangAgent
 		return {};
 	}
 
-	auto AgentService::restart_service(const std::string& message) -> std::expected<void, std::string>
+	auto AgentService::restart_service(const boost::json::object& object) -> std::expected<void, std::string>
 	{
 		if (engine_ == nullptr)
 		{
@@ -728,7 +834,7 @@ namespace YirangAgent
 		return {};
 	}
 
-	auto AgentService::reboot_device(const std::string& message) -> std::expected<void, std::string>
+	auto AgentService::reboot_device(const boost::json::object& object) -> std::expected<void, std::string>
 	{
 		if (system_ == nullptr)
 		{

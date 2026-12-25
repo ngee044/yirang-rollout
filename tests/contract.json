@@ -1,0 +1,9 @@
+{
+    "commands": ["download_version", "apply_version", "current_status", "clean_old_version", "rollback_version", "update_configuration", "restart_service", "reboot_device"],
+    "confirmation": ["clean_old_version", "reboot_device"],
+    "valid_ids": ["v1", "rel_20260808_1", "v2.0-rc", "release..date"],
+    "invalid_ids": ["", ".", "..", "a/b", "a\\b", "C:rel", ".staging-1", ".Agent.lock", ".retired-v1", ".RETIRED-old", "foo\u0000bar", "release.", "release ", "NUL", "com1.log", "a:stream", ".agent.locK", "COM¹", "lpt².txt", "cOm³.exe"],
+    "valid_paths": ["app.exe", "lib/app..exe", "cfg/app.json"],
+    "invalid_paths": ["", ".", "../escape", "a/../b", "a/./b", "a//b", "a/", "/etc", "c:/file", "d:\\file", "file:stream", "bin/nul.exe", "dir\u0000x/app", "dir/COM¹.exe", "lPt²", ".Yirang-Checksums.json", ".yirang-checksums.json.tmp"],
+    "conflict_pairs": ["App.exe|app.exe", "Å.txt|å.txt", "DIR/한글|dir/한글", "bin|BIN/app", "dir/App|DIR"]
+}

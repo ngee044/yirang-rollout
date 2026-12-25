@@ -1,9 +1,14 @@
 #include <gtest/gtest.h>
 
+#include "TemporaryDirectory.h"
+#include "AgentStorage.h"
+
 #include "AgentMessage.h"
 #include "AgentService.h"
-#include "IArtifactStore.h"
-#include "PosixProcessSupervisor.h"
+#include "JsonFile.h"
+#include "ReleasePath.h"
+#include "IDownloadSource.h"
+#include "NativeProcess.h"
 #include "IMessagePublisher.h"
 
 #include "ISystemControl.h"
@@ -14,36 +19,20 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string>
-#include <random>
 
 using namespace YirangAgent;
 
 namespace
 {
-	class TemporaryTree
+	class TemporaryTree : public TestSupport::TemporaryDirectory
 	{
 	public:
-		TemporaryTree(void)
-		{
-			static int sequence = 0;
-			static const auto token = std::to_string(std::random_device{}());
-			root_ = std::filesystem::temp_directory_path() / ("yirang-agent-test-" + token + "-" + std::to_string(++sequence));
-
-			std::error_code error;
-			std::filesystem::create_directories(root_, error);
-		}
-
-		~TemporaryTree(void)
-		{
-			std::error_code error;
-			std::filesystem::remove_all(root_, error);
-		}
-
 		auto make_version(const std::string& release_id) -> std::string
 		{
-			const auto directory = root_ / "versions" / release_id;
+			const auto directory = root() / "versions" / release_id;
 
 			std::error_code error;
 			std::filesystem::create_directories(directory, error);
@@ -54,12 +43,12 @@ namespace
 			return directory.string();
 		}
 
-		auto version_root(void) const -> std::string { return (root_ / "versions").string(); }
-		auto service_root(void) const -> std::string { return (root_ / "service").string(); }
+		auto version_root(void) const -> std::string { return (root() / "versions").string(); }
+		auto service_root(void) const -> std::string { return (root() / "service").string(); }
 
 		auto make_sibling(const std::string& name) -> std::string
 		{
-			const auto directory = root_ / name;
+			const auto directory = root() / name;
 
 			std::error_code error;
 			std::filesystem::create_directories(directory, error);
@@ -69,9 +58,6 @@ namespace
 
 			return directory.string();
 		}
-
-	private:
-		std::filesystem::path root_;
 	};
 
 	auto make_service(const TemporaryTree& tree) -> AgentService
@@ -130,57 +116,47 @@ namespace
 		std::string failure_;
 	};
 
-	class FailingStore : public Artifact::IArtifactStore
+	class FailingStore : public Artifact::IDownloadSource
 	{
 	public:
-		auto upload(const std::string&, const std::string&) -> std::expected<void, std::string> override { return std::unexpected("not used"); }
-
-		auto presign(const std::string&) -> std::expected<std::string, std::string> override { return std::unexpected("not used"); }
-
-		auto download(const std::string&, const std::string&) -> std::expected<void, std::string> override { return std::unexpected("download refused"); }
-
-		auto exists(const std::string&) -> std::expected<bool, std::string> override { return std::unexpected("not used"); }
-	};
-
-	class MissingObjectStore : public Artifact::IArtifactStore
-	{
-	public:
-		auto upload(const std::string&, const std::string&) -> std::expected<void, std::string> override { return std::unexpected("not used"); }
-
-		auto presign(const std::string&) -> std::expected<std::string, std::string> override { return std::unexpected("not used"); }
-
-		auto download(const std::string& object_key, const std::string&) -> std::expected<void, std::string> override
+		auto download(const std::string&, const std::string&, const std::string&) -> std::expected<void, Artifact::DownloadError> override
 		{
-			return std::unexpected(std::format("cannot download '{}': Failed to download file: Not Found", object_key));
+			++attempts;
+			return std::unexpected(Artifact::DownloadError{ "download refused", false });
 		}
-
-		auto exists(const std::string&) -> std::expected<bool, std::string> override { return false; }
+		int attempts{ 0 };
 	};
 
-	class ContentStore : public Artifact::IArtifactStore
+	class MissingObjectStore : public Artifact::IDownloadSource
 	{
 	public:
-		explicit ContentStore(std::string content) : content_(std::move(content)) {}
-
-		auto upload(const std::string&, const std::string&) -> std::expected<void, std::string> override { return std::unexpected("not used"); }
-
-		auto presign(const std::string&) -> std::expected<std::string, std::string> override { return std::unexpected("not used"); }
-
-		auto download(const std::string&, const std::string& local_path) -> std::expected<void, std::string> override
+		auto download(const std::string& key, const std::string&, const std::string&) -> std::expected<void, Artifact::DownloadError> override
 		{
+			return std::unexpected(Artifact::DownloadError{ std::format("artifact '{}' does not exist in the store", key), true });
+		}
+	};
+
+	class ContentStore : public Artifact::IDownloadSource
+	{
+	public:
+		explicit ContentStore(std::string content, int failures = 0) : content_(std::move(content)), failures_(failures) {}
+		auto download(const std::string&, const std::string&, const std::string& local_path) -> std::expected<void, Artifact::DownloadError> override
+		{
+			if (attempts++ < failures_)
+			{
+				return std::unexpected(Artifact::DownloadError{ "temporarily unavailable", false });
+			}
 			std::error_code error;
 			std::filesystem::create_directories(std::filesystem::path(local_path).parent_path(), error);
-
 			std::ofstream stream(local_path, std::ios::binary);
 			stream << content_;
-
 			return {};
 		}
-
-		auto exists(const std::string&) -> std::expected<bool, std::string> override { return true; }
+		int attempts{ 0 };
 
 	private:
 		std::string content_;
+		int failures_;
 	};
 
 	auto envelope(const std::string& command, const std::string& payload = "{}") -> std::string
@@ -307,7 +283,10 @@ TEST(AgentServiceTest, CleanOldVersionRejectsServiceSymlinkInsideCache)
 {
 	TemporaryTree tree;
 	const auto release = tree.make_version("rel_1");
-	std::filesystem::create_directory_symlink(tree.version_root(), tree.service_root());
+	if (!TestSupport::create_test_link(tree.version_root(), tree.service_root()))
+	{
+		GTEST_SKIP() << "this filesystem or account cannot create symbolic links";
+	}
 	auto publisher = std::make_shared<RecordingPublisher>();
 	AgentOptions options;
 	options.version_root = tree.version_root();
@@ -325,7 +304,10 @@ TEST(AgentServiceTest, CleanOldVersionPreservesReleasesAliasedIntoCache)
 	TemporaryTree tree;
 	const auto release = tree.make_version("active");
 	std::filesystem::create_directories(tree.service_root());
-	std::filesystem::create_directory_symlink(tree.version_root(), std::filesystem::path(tree.service_root()) / "releases");
+	if (!TestSupport::create_test_link(tree.version_root(), std::filesystem::path(tree.service_root()) / "releases"))
+	{
+		GTEST_SKIP() << "this filesystem or account cannot create symbolic links";
+	}
 	auto publisher = std::make_shared<RecordingPublisher>();
 	AgentOptions options;
 	options.version_root = tree.version_root();
@@ -398,7 +380,7 @@ TEST(AgentServiceTest, UpdateConfigurationMergesValuesIntoTheActiveRelease)
 	Deploy::ServiceSpec spec;
 	spec.executable = "app.exe";
 
-	auto engine = std::make_shared<Deploy::DeploymentEngine>(installer, std::make_shared<Process::PosixProcessSupervisor>(), spec, Health::HealthCheckSpec{});
+	auto engine = std::make_shared<Deploy::DeploymentEngine>(installer, std::make_shared<Process::NativeProcessSupervisor>(), spec, Health::HealthCheckSpec{});
 
 	AgentOptions options;
 	options.version_root = tree.version_root();
@@ -407,6 +389,7 @@ TEST(AgentServiceTest, UpdateConfigurationMergesValuesIntoTheActiveRelease)
 
 	AgentService service(options, nullptr, publisher, engine);
 
+	const auto existing = tree.write("service/releases/rel_1/config/app.json.tmp", "in use");
 	const auto payload = R"({"path":"config/app.json","values":{"endpoint":"https://new","nested":{"b":9}}})";
 	EXPECT_TRUE(service.handle(envelope(Commands::kUpdateConfiguration, payload)).has_value());
 	EXPECT_NE(publisher->body().find("\"success\":true"), std::string::npos) << publisher->body();
@@ -416,6 +399,8 @@ TEST(AgentServiceTest, UpdateConfigurationMergesValuesIntoTheActiveRelease)
 	buffer << stream.rdbuf();
 
 	const auto document = boost::json::parse(buffer.str()).as_object();
+	EXPECT_TRUE(std::filesystem::exists(existing));
+	EXPECT_EQ(tree.read("service/releases/rel_1/config/app.json.tmp"), "in use");
 	EXPECT_EQ(document.at("endpoint").as_string(), "https://new");
 	EXPECT_EQ(document.at("retries").as_int64(), 1) << "병합이 건드리지 않은 키를 잃었다";
 	EXPECT_EQ(document.at("nested").as_object().at("a").as_int64(), 1) << "중첩 객체가 통째로 교체됐다";
@@ -439,7 +424,7 @@ TEST(AgentServiceTest, UpdateConfigurationRejectsAPathThatEscapesTheRelease)
 	Deploy::ServiceSpec spec;
 	spec.executable = "app.exe";
 
-	auto engine = std::make_shared<Deploy::DeploymentEngine>(installer, std::make_shared<Process::PosixProcessSupervisor>(), spec, Health::HealthCheckSpec{});
+	auto engine = std::make_shared<Deploy::DeploymentEngine>(installer, std::make_shared<Process::NativeProcessSupervisor>(), spec, Health::HealthCheckSpec{});
 
 	AgentOptions options;
 	options.version_root = tree.version_root();
@@ -521,7 +506,7 @@ TEST(AgentServiceTest, ApplyRejectsAVersionThatWasNotDownloaded)
 	spec.executable = "app.exe";
 
 	auto engine = std::make_shared<Deploy::DeploymentEngine>(std::make_shared<Install::ReleaseInstaller>(install_options),
-															 std::make_shared<Process::PosixProcessSupervisor>(), spec, Health::HealthCheckSpec{});
+															 std::make_shared<Process::NativeProcessSupervisor>(), spec, Health::HealthCheckSpec{});
 
 	AgentOptions options;
 	options.version_root = tree.version_root();
@@ -564,13 +549,14 @@ TEST(AgentServiceTest, FailedDownloadLeavesNoVersionDirectory)
 
 	AgentService service(options, store, nullptr);
 
-	const auto result = service.handle(envelope(Commands::kDownloadVersion, R"({"release_id":"rel_2","artifacts":[{"install_path":"app.exe","sha256":"deadbeef"}]})"));
+	const auto result = service.handle(envelope(
+		Commands::kDownloadVersion, R"({"release_id":"rel_2","artifacts":[{"install_path":"app.exe","download_url":"https://s3.example/test","sha256":"deadbeef"}]})"));
 
 	ASSERT_FALSE(result.has_value());
 	EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(tree.version_root()) / "rel_2"));
 }
 
-TEST(AgentServiceTest, ReplyQueueUrlOverridesConfiguredResultQueue)
+TEST(AgentServiceTest, UsesReplyQueueWhenNoResultQueueIsConfigured)
 {
 	TemporaryTree tree;
 	auto publisher = std::make_shared<RecordingPublisher>();
@@ -622,7 +608,8 @@ TEST(AgentServiceTest, DownloadVersionKeepsTheVersionRootWhenReleaseIdIsAPathRef
 
 	AgentService service(options, store, publisher);
 
-	const auto result = service.handle(envelope(Commands::kDownloadVersion, R"({"release_id":".","artifacts":[{"install_path":"app.exe","sha256":"deadbeef"}]})"));
+	const auto result = service.handle(envelope(
+		Commands::kDownloadVersion, R"({"release_id":".","artifacts":[{"install_path":"app.exe","download_url":"https://s3.example/test","sha256":"deadbeef"}]})"));
 
 	ASSERT_TRUE(result.has_value());
 	EXPECT_NE(publisher->body().find("path reference"), std::string::npos) << publisher->body();
@@ -645,8 +632,9 @@ TEST(AgentServiceTest, DownloadVersionKeepsSiblingsWhenReleaseIdEscapesTheVersio
 
 	AgentService service(options, store, publisher);
 
-	const auto result
-		= service.handle(envelope(Commands::kDownloadVersion, R"({"release_id":"../neighbour","artifacts":[{"install_path":"app.exe","sha256":"deadbeef"}]})"));
+	const auto result = service.handle(
+		envelope(Commands::kDownloadVersion,
+				 R"({"release_id":"../neighbour","artifacts":[{"install_path":"app.exe","download_url":"https://s3.example/test","sha256":"deadbeef"}]})"));
 
 	ASSERT_TRUE(result.has_value());
 	EXPECT_NE(publisher->body().find("path separator"), std::string::npos) << publisher->body();
@@ -668,7 +656,8 @@ TEST(AgentServiceTest, DownloadVersionRejectsEveryReleaseIdThatIsNotASingleName)
 
 		AgentService service(options, store, nullptr);
 
-		const std::string payload = std::string(R"({"release_id":")") + release_id + R"(","artifacts":[{"install_path":"app.exe","sha256":"deadbeef"}]})";
+		const std::string payload = std::string(R"({"release_id":")") + release_id
+									+ R"(","artifacts":[{"install_path":"app.exe","download_url":"https://s3.example/test","sha256":"deadbeef"}]})";
 
 		const auto result = service.handle(envelope(Commands::kDownloadVersion, payload));
 
@@ -691,7 +680,7 @@ TEST(AgentServiceTest, ApplyAndRollbackRejectAPathReferenceBeforeReachingTheEngi
 	spec.executable = "app.exe";
 
 	auto engine = std::make_shared<Deploy::DeploymentEngine>(std::make_shared<Install::ReleaseInstaller>(install_options),
-															 std::make_shared<Process::PosixProcessSupervisor>(), spec, Health::HealthCheckSpec{});
+															 std::make_shared<Process::NativeProcessSupervisor>(), spec, Health::HealthCheckSpec{});
 
 	AgentOptions options;
 	options.version_root = tree.version_root();
@@ -722,7 +711,8 @@ TEST(AgentServiceTest, MissingReleaseIdIsConsumedAndReported)
 
 	AgentService service(options, store, publisher);
 
-	const auto result = service.handle(envelope(Commands::kDownloadVersion, R"({"artifacts":[{"install_path":"app.exe","sha256":"deadbeef"}]})"));
+	const auto result = service.handle(
+		envelope(Commands::kDownloadVersion, R"({"artifacts":[{"install_path":"app.exe","download_url":"https://s3.example/test","sha256":"deadbeef"}]})"));
 
 	ASSERT_TRUE(result.has_value());
 	EXPECT_EQ(publisher->count(), 1);
@@ -742,8 +732,9 @@ TEST(AgentServiceTest, InstallPathEscapeIsConsumedAndReported)
 
 	AgentService service(options, store, publisher);
 
-	const auto result
-		= service.handle(envelope(Commands::kDownloadVersion, R"({"release_id":"rel_1","artifacts":[{"install_path":"../escape.exe","sha256":"deadbeef"}]})"));
+	const auto result = service.handle(
+		envelope(Commands::kDownloadVersion,
+				 R"({"release_id":"rel_1","artifacts":[{"install_path":"../escape.exe","download_url":"https://s3.example/test","sha256":"deadbeef"}]})"));
 
 	ASSERT_TRUE(result.has_value());
 	EXPECT_NE(publisher->body().find("install_path"), std::string::npos) << publisher->body();
@@ -762,7 +753,8 @@ TEST(AgentServiceTest, Sha256MismatchIsConsumedAndReported)
 
 	AgentService service(options, store, publisher);
 
-	const auto result = service.handle(envelope(Commands::kDownloadVersion, R"({"release_id":"rel_1","artifacts":[{"install_path":"app.exe","sha256":"deadbeef"}]})"));
+	const auto result = service.handle(envelope(
+		Commands::kDownloadVersion, R"({"release_id":"rel_1","artifacts":[{"install_path":"app.exe","download_url":"https://s3.example/test","sha256":"deadbeef"}]})"));
 
 	ASSERT_TRUE(result.has_value());
 	EXPECT_EQ(publisher->count(), 1);
@@ -782,7 +774,8 @@ TEST(AgentServiceTest, AbsentObjectIsConsumedWhenTheStoreConfirmsAbsence)
 
 	AgentService service(options, store, publisher);
 
-	const auto result = service.handle(envelope(Commands::kDownloadVersion, R"({"release_id":"rel_1","artifacts":[{"install_path":"app.exe","sha256":"deadbeef"}]})"));
+	const auto result = service.handle(envelope(
+		Commands::kDownloadVersion, R"({"release_id":"rel_1","artifacts":[{"install_path":"app.exe","download_url":"https://s3.example/test","sha256":"deadbeef"}]})"));
 
 	ASSERT_TRUE(result.has_value());
 	EXPECT_EQ(publisher->count(), 1);
@@ -801,7 +794,8 @@ TEST(AgentServiceTest, TransientFailureIsRetriedUntilTheAttemptLimit)
 
 	AgentService service(options, store, publisher);
 
-	const auto raw = envelope(Commands::kDownloadVersion, R"({"release_id":"rel_2","artifacts":[{"install_path":"app.exe","sha256":"deadbeef"}]})");
+	const auto raw = envelope(Commands::kDownloadVersion,
+							  R"({"release_id":"rel_2","artifacts":[{"install_path":"app.exe","download_url":"https://s3.example/test","sha256":"deadbeef"}]})");
 
 	for (uint32_t attempt = 1; attempt < kMaxTransientAttempts; ++attempt)
 	{
@@ -810,6 +804,7 @@ TEST(AgentServiceTest, TransientFailureIsRetriedUntilTheAttemptLimit)
 
 	EXPECT_TRUE(service.handle(raw).has_value());
 	EXPECT_EQ(publisher->count(), static_cast<int>(kMaxTransientAttempts));
+	EXPECT_EQ(store->attempts, static_cast<int>(kMaxTransientAttempts) * 3);
 }
 
 TEST(AgentServiceTest, AnotherMessageResetsTheAttemptCounter)
@@ -822,8 +817,10 @@ TEST(AgentServiceTest, AnotherMessageResetsTheAttemptCounter)
 
 	AgentService service(options, store, nullptr);
 
-	const auto first = envelope(Commands::kDownloadVersion, R"({"release_id":"rel_a","artifacts":[{"install_path":"app.exe","sha256":"deadbeef"}]})");
-	const auto second = envelope(Commands::kDownloadVersion, R"({"release_id":"rel_b","artifacts":[{"install_path":"app.exe","sha256":"deadbeef"}]})");
+	const auto first = envelope(Commands::kDownloadVersion,
+								R"({"release_id":"rel_a","artifacts":[{"install_path":"app.exe","download_url":"https://s3.example/test","sha256":"deadbeef"}]})");
+	const auto second = envelope(Commands::kDownloadVersion,
+								 R"({"release_id":"rel_b","artifacts":[{"install_path":"app.exe","download_url":"https://s3.example/test","sha256":"deadbeef"}]})");
 
 	for (uint32_t attempt = 1; attempt < kMaxTransientAttempts; ++attempt)
 	{
@@ -845,7 +842,8 @@ TEST(AgentServiceTest, PermanentFailureClearsTheAttemptCounter)
 	AgentService service(options, store, nullptr);
 
 	const auto broken = envelope(Commands::kDownloadVersion, R"({"release_id":"rel_1","artifacts":[]})");
-	const auto transient = envelope(Commands::kDownloadVersion, R"({"release_id":"rel_1","artifacts":[{"install_path":"app.exe","sha256":"deadbeef"}]})");
+	const auto transient = envelope(Commands::kDownloadVersion,
+									R"({"release_id":"rel_1","artifacts":[{"install_path":"app.exe","download_url":"https://s3.example/test","sha256":"deadbeef"}]})");
 
 	for (uint32_t attempt = 1; attempt < kMaxTransientAttempts; ++attempt)
 	{
@@ -1011,4 +1009,339 @@ TEST(AgentServiceTest, ADeviceWithoutAGroupRefusesAGroupTargetedCommand)
 	EXPECT_EQ(publisher->count(), 1);
 	EXPECT_NE(publisher->body().find("\"success\":false"), std::string::npos) << publisher->body();
 	EXPECT_TRUE(std::filesystem::exists(tree.version_root() + "/rel_1"));
+}
+
+TEST(AgentServiceTest, CleanPreservesServiceReachedThroughAnOutwardCacheLink)
+{
+	TemporaryTree tree;
+	tree.make_version("v1");
+	std::filesystem::create_directories(tree.service_root());
+	const auto entry = std::filesystem::path(tree.version_root()) / "live";
+	if (!TestSupport::create_test_link(tree.service_root(), entry))
+	{
+		GTEST_SKIP() << "this filesystem or account cannot create symbolic links";
+	}
+	const auto alias = std::filesystem::path(tree.service_root()).parent_path() / "alias";
+	if (!TestSupport::create_test_link(entry, alias))
+	{
+		GTEST_SKIP() << "this filesystem or account cannot create symbolic links";
+	}
+	const auto state = entry / "state.json";
+	std::ofstream(state) << R"({"active":"v1"})";
+
+	for (const auto& path : { entry, alias })
+	{
+		auto publisher = std::make_shared<RecordingPublisher>();
+		AgentOptions options;
+		options.version_root = tree.version_root();
+		options.service_root = path.string();
+		options.result_queue_url = "https://sqs.example/results";
+		AgentService service(options, nullptr, publisher);
+		ASSERT_TRUE(service.handle(envelope(Commands::kCleanOldVersion)).has_value());
+		EXPECT_NE(publisher->body().find("\"success\":false"), std::string::npos);
+		EXPECT_TRUE(std::filesystem::is_symlink(entry));
+		EXPECT_TRUE(std::filesystem::is_regular_file(state));
+		EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(tree.version_root()) / "v1"));
+	}
+}
+
+TEST(AgentMessageTest, SharedCommandAndPathContract)
+{
+	const auto contract = Storage::read_json_object(YIRANG_CONTRACT_PATH);
+	ASSERT_TRUE(contract.has_value());
+	const auto names = boost::json::value_to<std::vector<std::string>>(contract->at("commands"));
+	const auto destructive = boost::json::value_to<std::vector<std::string>>(contract->at("confirmation"));
+	EXPECT_TRUE(std::ranges::equal(names, Commands::kAll));
+	EXPECT_TRUE(std::ranges::equal(destructive, Commands::kDestructive));
+	const TemporaryTree tree;
+	EXPECT_TRUE(std::ranges::is_permutation(names, make_service(tree).commands()));
+	for (const auto& pair : boost::json::value_to<std::vector<std::string>>(contract->at("conflict_pairs")))
+	{
+		const auto boundary = pair.find('|');
+		ASSERT_NE(boundary, std::string::npos);
+		std::set<std::string> paths;
+		ASSERT_TRUE(Storage::claim_install_path(paths, pair.substr(0, boundary)).has_value());
+		EXPECT_FALSE(Storage::claim_install_path(paths, pair.substr(boundary + 1)).has_value()) << pair;
+	}
+	for (bool valid : { true, false })
+	{
+		for (const auto& id : boost::json::value_to<std::vector<std::string>>(contract->at(valid ? "valid_ids" : "invalid_ids")))
+		{
+			EXPECT_EQ(Storage::validate_release_id(id).has_value(), valid) << id;
+		}
+		for (const auto& path : boost::json::value_to<std::vector<std::string>>(contract->at(valid ? "valid_paths" : "invalid_paths")))
+		{
+			EXPECT_EQ(Storage::validate_relative_path(path, "install_path").has_value(), valid) << path;
+		}
+	}
+}
+
+TEST(AgentMessageTest, RejectsInvalidCommandAndRoutingFieldsButIgnoresExtensions)
+{
+	for (const auto* invalid : { "{}", R"({"command":""})", R"({"command":1})", R"({"command":"reboot_device\u0000extra"})",
+								 R"({"command":"current_status","target_group":123})", R"({"command":"current_status","reply_queue_url":true})" })
+	{
+		EXPECT_FALSE(parse_agent_message(invalid).has_value());
+	}
+	EXPECT_TRUE(parse_agent_message(R"({"command":"current_status","future":1})").has_value());
+}
+
+TEST(AgentServiceTest, ReplayedRequestAfterRestartDoesNotScheduleAnotherReboot)
+{
+	TemporaryTree tree;
+	auto publisher = std::make_shared<RecordingPublisher>();
+	auto system = std::make_shared<RecordingSystemControl>();
+	AgentOptions options;
+	options.service_root = tree.service_root();
+	options.version_root = tree.version_root();
+	options.result_queue_url = "https://sqs.example/results";
+	const auto command = envelope(Commands::kRebootDevice, R"({"request_id":"r_1"})");
+
+	{
+		AgentService first(options, nullptr, publisher, nullptr, system);
+		ASSERT_TRUE(first.handle(command).has_value());
+		ASSERT_TRUE(first.handle(command).has_value());
+	}
+	AgentService resumed(options, nullptr, publisher, nullptr, system);
+	ASSERT_TRUE(resumed.handle(command).has_value());
+	EXPECT_EQ(system->count(), 1);
+	EXPECT_EQ(publisher->count(), 3);
+	EXPECT_NE(publisher->body().find("\"request_id\":\"r_1\""), std::string::npos);
+	EXPECT_NE(publisher->body().find("\"success\":true"), std::string::npos);
+	ASSERT_TRUE(resumed.handle(envelope(Commands::kRebootDevice, R"({"request_id":"r_2"})")).has_value());
+	EXPECT_EQ(system->count(), 2);
+}
+
+TEST(AgentServiceTest, OldCleanRequestCannotEraseANewerDownload)
+{
+	TemporaryTree tree;
+	tree.make_version("old");
+	auto service = make_service(tree);
+	const auto clean = envelope(Commands::kCleanOldVersion, R"({"request_id":"clean-1"})");
+	ASSERT_TRUE(service.handle(clean).has_value());
+	ASSERT_FALSE(std::filesystem::exists(std::filesystem::path(tree.version_root()) / "old"));
+	const auto fresh = tree.make_version("fresh");
+	auto resumed = make_service(tree);
+	ASSERT_TRUE(resumed.handle(clean).has_value());
+	EXPECT_TRUE(std::filesystem::is_directory(fresh));
+}
+
+TEST(AgentServiceTest, RejectsReusedOrInvalidRequestIdsWithoutSideEffects)
+{
+	TemporaryTree tree;
+	tree.make_version("old");
+	auto publisher = std::make_shared<RecordingPublisher>();
+	auto system = std::make_shared<RecordingSystemControl>();
+	AgentOptions options;
+	options.service_root = tree.service_root();
+	options.version_root = tree.version_root();
+	options.result_queue_url = "https://sqs.example/results";
+	AgentService service(options, nullptr, publisher, nullptr, system);
+	ASSERT_TRUE(service.handle(envelope(Commands::kCleanOldVersion, R"({"request_id":"first"})")).has_value());
+	for (const auto* payload : { R"({"request_id":"first"})", R"({"request_id":"../invalid"})", R"({"request_id":42})", "[]" })
+	{
+		ASSERT_TRUE(service.handle(envelope(Commands::kRebootDevice, payload)).has_value());
+		EXPECT_NE(publisher->body().find("\"success\":false"), std::string::npos);
+	}
+	EXPECT_EQ(system->count(), 0);
+}
+
+TEST(AgentServiceTest, UnwritableHistoryPreventsUntrackedDestructiveCommand)
+{
+	TemporaryTree tree;
+	auto system = std::make_shared<RecordingSystemControl>();
+	AgentOptions options;
+	options.service_root = tree.service_root();
+	std::filesystem::create_directories(std::filesystem::path(tree.service_root()) / "commands.json.tmp");
+	AgentService service(options, nullptr, nullptr, nullptr, system);
+	EXPECT_FALSE(service.handle(envelope(Commands::kRebootDevice, R"({"request_id":"first"})")).has_value());
+	EXPECT_EQ(system->count(), 0);
+}
+
+TEST(AgentServiceTest, FailedDownloadDoesNotReplaceACompleteCache)
+{
+	TemporaryTree tree;
+	const auto previous = tree.make_version("v1");
+	const auto publisher = std::make_shared<RecordingPublisher>();
+	AgentOptions options;
+	options.version_root = tree.version_root();
+	options.service_root = tree.service_root();
+	options.result_queue_url = "https://sqs.example/results";
+	AgentService service(options, std::make_shared<ContentStore>("corrupt"), publisher);
+	ASSERT_TRUE(service
+					.handle(envelope(Commands::kDownloadVersion,
+									 R"({"release_id":"v1","artifacts":[{"install_path":"app.exe","download_url":"https://s3.example/test","sha256":"wrong"}]})"))
+					.has_value());
+	EXPECT_NE(publisher->body().find("sha256 mismatch"), std::string::npos);
+	std::string original;
+	std::ifstream(std::filesystem::path(previous) / "app.exe") >> original;
+	EXPECT_EQ(original, "payload");
+	EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(tree.version_root()) / ".staging-v1"));
+}
+
+TEST(AgentServiceTest, MissingSignedUrlFailsBeforeDownload)
+{
+	TemporaryTree tree;
+	auto store = std::make_shared<FailingStore>();
+	auto publisher = std::make_shared<RecordingPublisher>();
+	AgentOptions options;
+	options.version_root = tree.version_root();
+	options.result_queue_url = "https://sqs.example/results";
+	AgentService service(options, store, publisher);
+	ASSERT_TRUE(service.handle(envelope(Commands::kDownloadVersion, R"({"release_id":"rel_1","artifacts":[{"install_path":"app","sha256":"bad"}]})")).has_value());
+	EXPECT_TRUE(publisher->body().contains("download_url"));
+	EXPECT_EQ(store->attempts, 0);
+}
+
+TEST(AgentServiceTest, RetriesTransientTransferAndPublishesVerifiedBytes)
+{
+	TemporaryTree tree;
+	auto store = std::make_shared<ContentStore>("abc", 2);
+	AgentOptions options;
+	options.version_root = tree.version_root();
+	AgentService service(options, store, nullptr);
+	ASSERT_TRUE(
+		service
+			.handle(envelope(
+				Commands::kDownloadVersion,
+				R"({"release_id":"v1","artifacts":[{"install_path":"bin/app","download_url":"https://s3.example/test","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]})"))
+			.has_value());
+	EXPECT_EQ(store->attempts, 3);
+	EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(options.version_root) / "v1" / "bin" / "app"));
+}
+
+TEST(AgentStorageTest, RecoversOnlyInterruptedWritesBeforeConsumption)
+{
+	TemporaryTree tree;
+	for (const auto* name : { "state.json", "runtime.json", "commands.json" })
+	{
+		tree.write(std::string("service/") + name, "complete");
+		tree.write(std::string("service/") + name + ".tmp", "partial");
+	}
+	tree.write("service/other.tmp", "owned by service");
+	tree.write("versions/.staging-v1/app", "partial");
+	tree.write("versions/.retired-v1/app", "good");
+	tree.write("versions/.retired-v2/app", "old");
+	tree.write("versions/v2/app", "latest");
+	AgentStorage storage;
+	auto ready = storage.prepare(tree.version_root(), tree.service_root());
+	ASSERT_TRUE(ready.has_value()) << ready.error();
+	EXPECT_EQ(tree.read("versions/v1/app"), "good");
+	EXPECT_EQ(tree.read("versions/v2/app"), "latest");
+	EXPECT_FALSE(std::filesystem::exists(tree.path("versions/.retired-v2")));
+	EXPECT_FALSE(std::filesystem::exists(tree.path("versions/.staging-v1")));
+	EXPECT_EQ(tree.read("service/other.tmp"), "owned by service");
+	for (const auto* name : { "state.json", "runtime.json", "commands.json" })
+	{
+		EXPECT_EQ(tree.read(std::string("service/") + name), "complete");
+		EXPECT_FALSE(std::filesystem::exists(tree.path(std::string("service/") + name + ".tmp")));
+	}
+}
+
+TEST(AgentStorageTest, RefusesConcurrentAgentsEvenAfterCleaningAndReleasesLocksOnExit)
+{
+	TemporaryTree tree;
+	{
+		AgentStorage first;
+		ASSERT_TRUE(first.prepare(tree.version_root(), tree.service_root()).has_value());
+		tree.make_version("v1");
+		auto service = make_service(tree);
+		ASSERT_TRUE(service.handle(envelope(Commands::kCleanOldVersion)).has_value());
+		EXPECT_FALSE(std::filesystem::exists(tree.path("versions/v1")));
+		AgentStorage competing_cache;
+		EXPECT_FALSE(competing_cache.prepare(tree.version_root(), tree.path("other-service")).has_value());
+		AgentStorage competing_service;
+		EXPECT_FALSE(competing_service.prepare(tree.path("other-cache"), tree.service_root()).has_value());
+	}
+	AgentStorage restarted;
+	EXPECT_TRUE(restarted.prepare(tree.version_root(), tree.service_root()).has_value());
+}
+
+TEST(AgentStorageTest, RefusesUnexpectedTemporaryDirectoryWithoutRemovingIt)
+{
+	TemporaryTree tree;
+	tree.write("service/state.json.tmp/data", "keep");
+	AgentStorage storage;
+	EXPECT_FALSE(storage.prepare(tree.version_root(), tree.service_root()).has_value());
+	EXPECT_EQ(tree.read("service/state.json.tmp/data"), "keep");
+}
+
+TEST(AgentServiceTest, ResultMessagesCannotRunACommandOrRedirectReports)
+{
+	TemporaryTree tree;
+	auto publisher = std::make_shared<RecordingPublisher>();
+	auto system = std::make_shared<RecordingSystemControl>();
+	AgentOptions options;
+	options.device_id = "pc-1";
+	options.version_root = tree.version_root();
+	options.queue_url = "https://sqs.example/account/device";
+	options.result_queue_url = "https://sqs.example/account/results";
+	AgentService service(options, nullptr, publisher, nullptr, system);
+	ASSERT_TRUE(service.handle(R"({"device_id":"pc-1","command":"reboot_device","success":true,"detail":"done"})").has_value());
+	EXPECT_EQ(system->count(), 0);
+	ASSERT_TRUE(service.handle(R"({"command":"current_status","reply_queue_url":"https://sqs.example/account/device"})").has_value());
+	EXPECT_EQ(publisher->queue_url(), options.result_queue_url);
+	ASSERT_TRUE(service.handle(R"({"command":"current_status","reply_queue_url":"https://sqs.example/account/elsewhere"})").has_value());
+	EXPECT_EQ(publisher->queue_url(), options.result_queue_url);
+	const auto sent = publisher->count();
+	options.result_queue_url.clear();
+	AgentService dynamic(options, nullptr, publisher);
+	ASSERT_TRUE(dynamic.handle(R"({"command":"current_status","reply_queue_url":"https://sqs.example/account/device"})").has_value());
+	ASSERT_TRUE(dynamic.handle(R"({"command":"current_status","reply_queue_url":"https://sqs.example/other/results"})").has_value());
+	EXPECT_EQ(publisher->count(), sent);
+	ASSERT_TRUE(dynamic.handle(R"({"command":"current_status","reply_queue_url":"https://sqs.example/account/results"})").has_value());
+	EXPECT_EQ(publisher->count(), sent + 1);
+}
+
+TEST(AgentServiceTest, InterruptedCleanupCannotDeleteNewArrivalsOnReplay)
+{
+	if (!TestSupport::deletion_is_enforced())
+	{
+		GTEST_SKIP() << "directory permissions are not enforced";
+	}
+	TemporaryTree tree;
+	AgentOptions options;
+	options.version_root = tree.version_root();
+	options.service_root = tree.service_root();
+	options.result_queue_url = "https://sqs.example/results";
+	auto publisher = std::make_shared<RecordingPublisher>();
+	auto locked = tree.make_version("first");
+	std::filesystem::permissions(locked, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+	const auto request = envelope(Commands::kCleanOldVersion, R"({"request_id":"clean-1"})");
+	AgentService first(options, nullptr, publisher);
+	EXPECT_TRUE(first.handle(request).has_value());
+	std::filesystem::permissions(locked, std::filesystem::perms::owner_all);
+	const auto failure = publisher->body();
+	EXPECT_NE(failure.find(R"("success":false)"), std::string::npos);
+	auto next = tree.make_version("next");
+	AgentService second(options, nullptr, publisher);
+	EXPECT_TRUE(second.handle(request).has_value());
+	EXPECT_EQ(failure, publisher->body());
+	EXPECT_TRUE(std::filesystem::is_directory(next));
+	EXPECT_TRUE(second.handle(envelope(Commands::kCleanOldVersion, R"({"request_id":"clean-2"})")).has_value());
+	EXPECT_FALSE(std::filesystem::exists(next));
+}
+
+TEST(AgentServiceTest, TransientDownloadReservesTheRequestUntilTheSamePayloadSucceeds)
+{
+	TemporaryTree tree;
+	tree.make_version("keep");
+	auto store = std::make_shared<ContentStore>("abc", 3);
+	AgentOptions options;
+	options.version_root = tree.version_root();
+	options.service_root = tree.service_root();
+	const auto download = envelope(
+		Commands::kDownloadVersion,
+		R"({"request_id":"retry","release_id":"v1","artifacts":[{"install_path":"bin/app","download_url":"https://s3.example/test","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]})");
+	AgentService first(options, store, nullptr);
+	ASSERT_FALSE(first.handle(download).has_value());
+	EXPECT_EQ(store->attempts, 3);
+
+	AgentService second(options, store, nullptr);
+	ASSERT_TRUE(second.handle(envelope(Commands::kCleanOldVersion, R"({"request_id":"retry"})")).has_value());
+	EXPECT_TRUE(std::filesystem::exists(tree.path("versions/keep/app.exe")));
+	ASSERT_TRUE(second.handle(download).has_value());
+	EXPECT_EQ(tree.read("versions/v1/bin/app"), "abc");
+	ASSERT_TRUE(second.handle(download).has_value());
+	EXPECT_EQ(store->attempts, 4);
 }

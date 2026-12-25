@@ -1,4 +1,5 @@
 #include "ReleaseManifest.h"
+#include "ReleasePath.h"
 
 #include <boost/json.hpp>
 
@@ -7,7 +8,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -53,8 +53,24 @@ namespace Release
 				return std::unexpected(std::format("manifest field '{}' is missing or not a string", key));
 			}
 
-			return std::string(object.at(key).as_string().c_str());
+			const auto& value = object.at(key).as_string();
+			if (value.find('\0') != boost::json::string::npos)
+			{
+				return std::unexpected(std::format("manifest field '{}' contains a null byte", key));
+			}
+			return std::string(value);
 		}
+	}
+
+	auto ReleaseManifest::text_sha256(const std::string& text) -> std::expected<std::string, std::string>
+	{
+		std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+		unsigned int length = 0;
+		if (EVP_Digest(text.data(), text.size(), digest.data(), &length, EVP_sha256(), nullptr) != 1)
+		{
+			return std::unexpected("cannot compute sha256 digest");
+		}
+		return to_hex(digest.data(), length);
 	}
 
 	auto ReleaseManifest::file_sha256(const std::string& path) -> std::expected<std::string, std::string>
@@ -97,6 +113,11 @@ namespace Release
 			}
 		}
 
+		if (stream.bad() || !stream.eof())
+		{
+			EVP_MD_CTX_free(context);
+			return std::unexpected(std::format("cannot read '{}' for hashing", path));
+		}
 		std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
 		unsigned int digest_length = 0;
 		if (EVP_DigestFinal_ex(context, digest.data(), &digest_length) != 1)
@@ -128,18 +149,16 @@ namespace Release
 		gmtime_r(&time, &utc);
 #endif
 
-		char buffer[32] = {};
-		std::snprintf(buffer, sizeof(buffer), "rel_%04d%02d%02d_%02d%02d%02d", utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec);
-
-		return std::format("{}_{}", buffer, to_hex(random_bytes.data(), random_bytes.size()));
+		return std::format("rel_{:04}{:02}{:02}_{:02}{:02}{:02}_{}", utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec,
+						   to_hex(random_bytes.data(), random_bytes.size()));
 	}
 
 	auto ReleaseManifest::build(const std::vector<std::string>& upload_file_list, const std::string& release_id, const std::chrono::system_clock::time_point& created_at)
 		-> std::expected<Manifest, std::string>
 	{
-		if (release_id.empty())
+		if (auto valid = Storage::validate_release_id(release_id); !valid)
 		{
-			return std::unexpected("release_id is required");
+			return std::unexpected(valid.error());
 		}
 
 		if (upload_file_list.empty())
@@ -160,9 +179,8 @@ namespace Release
 			gmtime_r(&time, &utc);
 #endif
 
-			char buffer[32] = {};
-			std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:%02dZ", utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec);
-			manifest.created_at = buffer;
+			manifest.created_at
+				= std::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec);
 		}
 
 		std::set<std::string> claimed;
@@ -183,9 +201,9 @@ namespace Release
 			}
 
 			const std::string install_path = path.filename().string();
-			if (!claimed.insert(install_path).second)
+			if (auto valid = Storage::claim_install_path(claimed, install_path); !valid)
 			{
-				return std::unexpected(std::format("duplicate install path '{}' — two upload files share the same file name", install_path));
+				return std::unexpected(valid.error());
 			}
 
 			auto hash = file_sha256(source);
@@ -258,9 +276,9 @@ namespace Release
 			return std::unexpected(release_id.error());
 		}
 
-		if (release_id.value().empty())
+		if (auto valid = Storage::validate_release_id(*release_id); !valid)
 		{
-			return std::unexpected("manifest field 'release_id' is empty");
+			return std::unexpected(valid.error());
 		}
 
 		auto created_at = read_string(root, "created_at");
@@ -278,6 +296,7 @@ namespace Release
 		manifest.release_id = release_id.value();
 		manifest.created_at = created_at.value();
 
+		std::set<std::string> claimed;
 		for (const auto& element : root.at("artifacts").as_array())
 		{
 			if (!element.is_object())
@@ -293,9 +312,9 @@ namespace Release
 				return std::unexpected(install_path.error());
 			}
 
-			if (install_path.value().empty())
+			if (auto valid = Storage::claim_install_path(claimed, *install_path); !valid)
 			{
-				return std::unexpected("manifest artifact 'install_path' is empty");
+				return std::unexpected(valid.error());
 			}
 
 			auto sha256 = read_string(item, "sha256");

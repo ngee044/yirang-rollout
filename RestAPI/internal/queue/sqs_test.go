@@ -67,7 +67,7 @@ func TestSendPropagatesFailure(t *testing.T) {
 
 func TestReceiveDoesNotAcknowledge(t *testing.T) {
 	fake := &fakeAPI{received: []types.Message{
-		{MessageId: aws.String("1"), Body: aws.String("a"), ReceiptHandle: aws.String("h1")},
+		{MessageId: aws.String("1"), Body: aws.String("a"), ReceiptHandle: aws.String("h1"), Attributes: map[string]string{"SenderId": "role:session"}},
 		{MessageId: aws.String("2"), Body: aws.String("b"), ReceiptHandle: aws.String("h2")},
 	}}
 
@@ -78,6 +78,9 @@ func TestReceiveDoesNotAcknowledge(t *testing.T) {
 
 	if len(messages) != 2 {
 		t.Fatalf("received %d messages, want 2", len(messages))
+	}
+	if names := fake.receiveIn.MessageSystemAttributeNames; len(names) != 1 || names[0] != types.MessageSystemAttributeNameSenderId || messages[0].SenderID != "role:session" || messages[1].SenderID != "" {
+		t.Fatal("SQS SenderId was not requested and passed through")
 	}
 	if messages[0].ReceiptHandle != "h1" {
 		t.Errorf("receipt handle = %q, it is required to acknowledge later", messages[0].ReceiptHandle)

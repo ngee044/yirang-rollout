@@ -1,6 +1,9 @@
 #include "DeploymentEngine.h"
 
 #include "HealthChecker.h"
+#include "FileSync.h"
+#include "JsonFile.h"
+#include "ReleasePath.h"
 #include "NetworkProbe.h"
 #include "ProcessIdentity.h"
 #include "ProcessProbe.h"
@@ -9,8 +12,6 @@
 
 #include <filesystem>
 #include <format>
-#include <fstream>
-#include <sstream>
 #include <thread>
 
 namespace Deploy
@@ -37,7 +38,80 @@ namespace Deploy
 		return status && status.value().state == Process::ProcessState::Running;
 	}
 
-	auto DeploymentEngine::apply(const std::string& release_id, const std::string& source_directory) -> std::expected<void, std::string>
+	auto DeploymentEngine::watchdog(std::chrono::steady_clock::time_point now) -> std::expected<std::string, std::string>
+	{
+		if (!handle_ && !restart_pending_)
+		{
+			return std::string{};
+		}
+		while (!restarts_.empty() && now - restarts_.front() >= std::chrono::seconds(60))
+		{
+			restarts_.pop_front();
+		}
+		if (restarts_.empty())
+		{
+			watchdog_reverted_ = false;
+		}
+		if (handle_)
+		{
+			auto status = supervisor_->status(*handle_);
+			if (!status)
+			{
+				return std::unexpected(status.error());
+			}
+			if (status->state == Process::ProcessState::Running)
+			{
+				restart_pending_ = false;
+				return std::string{};
+			}
+			if (status->state != Process::ProcessState::Exited && status->state != Process::ProcessState::Signaled)
+			{
+				return std::unexpected("cannot determine the running service status");
+			}
+		}
+
+		if (restarts_.size() >= 3)
+		{
+			restart_pending_ = false;
+			if (watchdog_reverted_)
+			{
+				auto stopped = stop();
+				return std::unexpected(stopped ? "watchdog stopped restarting: both releases failed" : stopped.error());
+			}
+			watchdog_reverted_ = true;
+			restarts_.clear();
+			restarts_.push_back(now);
+			auto previous = restore_previous();
+			if (!previous)
+			{
+				return std::unexpected(std::format("watchdog could not recover a crash loop: {}", previous.error()));
+			}
+			return std::format("watchdog rolled back to '{}' after repeated exits", *previous);
+		}
+
+		restarts_.push_back(now);
+		auto restarted = restart();
+		if (!restarted)
+		{
+			restart_pending_ = !handle_;
+			return std::unexpected(restarted.error());
+		}
+		restart_pending_ = false;
+		return std::format("watchdog {}", last_detail_);
+	}
+
+	auto DeploymentEngine::apply(const std::string& release_id, const std::string& source_directory, const std::string& request_id) -> std::expected<void, std::string>
+	{
+		return switch_release(release_id, source_directory, request_id);
+	}
+
+	auto DeploymentEngine::rollback_to(const std::string& release_id, const std::string& request_id) -> std::expected<void, std::string>
+	{
+		return switch_release(release_id, std::nullopt, request_id);
+	}
+
+	auto DeploymentEngine::switch_release(const std::string& release_id, const std::optional<std::string>& source, const std::string& request_id)
+		-> std::expected<void, std::string>
 	{
 		if (installer_ == nullptr || supervisor_ == nullptr)
 		{
@@ -47,98 +121,164 @@ namespace Deploy
 		auto executable_valid = validate_service_executable();
 		if (!executable_valid)
 		{
-			return std::unexpected(executable_valid.error());
+			return executable_valid;
 		}
 
-		auto installed = installer_->install(release_id, source_directory);
-		if (!installed)
+		auto valid = Storage::validate_release_directory(std::filesystem::path(installer_->options().service_root) / "releases", release_id);
+		if (!valid)
 		{
-			return std::unexpected(installed.error());
+			return valid;
 		}
-
 		auto before = installer_->state();
 		if (!before)
 		{
 			return std::unexpected(before.error());
 		}
 
-		auto stopped = stop();
-		if (!stopped)
+		if (!handle_)
 		{
-			return std::unexpected(std::format("cannot stop the running service: {}", stopped.error()));
+			auto resumed = resume(before->active);
+			if (!resumed)
+			{
+				return resumed;
+			}
 		}
-
-		auto activated = installer_->activate(release_id);
-		if (!activated)
-		{
-			auto restored = start_active();
-
-			return std::unexpected(std::format("cannot activate '{}': {}{}", release_id, activated.error(),
-											   restored ? " (previous release restarted)" : " (previous release did not restart)"));
-		}
-
-		auto launched = launch(release_id);
-		if (!launched)
-		{
-			return recover(std::format("cannot start '{}': {}", release_id, launched.error()));
-		}
-
-		auto ready = await_ready();
-		if (!ready)
-		{
-			return recover(std::format("'{}' did not become ready: {}", release_id, ready.error()));
-		}
-
-		auto pruned = installer_->prune();
-
-		last_detail_ = std::format("applied release '{}'{}", release_id, pruned ? std::format(" (pruned {} old release(s))", pruned.value()) : std::string());
-
-		return {};
-	}
-
-	auto DeploymentEngine::rollback_to(const std::string& release_id) -> std::expected<void, std::string>
-	{
-		if (installer_ == nullptr || supervisor_ == nullptr)
-		{
-			return std::unexpected("deployment engine is not configured");
-		}
-
-		auto executable_valid = validate_service_executable();
-		if (!executable_valid)
-		{
-			return std::unexpected(executable_valid.error());
-		}
-
 		std::error_code error;
-		if (!std::filesystem::is_directory(installer_->release_directory(release_id), error))
+		const auto installed = std::filesystem::is_directory(std::filesystem::symlink_status(installer_->release_directory(release_id), error));
+		const bool replacing_active = source && before->active == release_id;
+		if (installed && before->active == release_id && handle_)
+		{
+			auto status = supervisor_->status(*handle_);
+			if (!status)
+			{
+				return std::unexpected(status.error());
+			}
+			if (status->state == Process::ProcessState::Unknown)
+			{
+				return std::unexpected("cannot confirm the active process status");
+			}
+			const auto unchanged = source ? installer_->matches_download(release_id, *source) : std::expected<bool, std::string>(true);
+			if (!unchanged)
+			{
+				return std::unexpected(unchanged.error());
+			}
+			if (*unchanged && status->state == Process::ProcessState::Running)
+			{
+				auto ready = before->pending_readiness ? complete_activation(release_id, before->restoring) : await_ready();
+				if (!ready)
+				{
+					return std::unexpected(std::format("active release '{}' is not ready: {}", release_id, ready.error()));
+				}
+
+				last_detail_ = std::format("release '{}' is already active and ready", release_id);
+				return {};
+			}
+		}
+
+		if (source)
+		{
+			if (!std::filesystem::is_directory(*source, error))
+			{
+				return std::unexpected(std::format("version '{}' is not downloaded (expected '{}')", release_id, *source));
+			}
+
+			if (installer_->options().require_verified_download)
+			{
+				auto program = Storage::regular_file(*source, service_.executable);
+				if (!program)
+				{
+					return std::unexpected(program.error());
+				}
+			}
+			service_.on_stage("install", release_id);
+			auto staged = replacing_active ? installer_->stage(release_id, *source) : installer_->install(release_id, *source);
+			if (!staged)
+			{
+				return staged;
+			}
+		}
+		else if (!installed)
 		{
 			return std::unexpected(std::format("cannot roll back to '{}': it is not installed", release_id));
 		}
 
+		service_.on_stage("stop", release_id);
 		auto stopped = stop();
 		if (!stopped)
 		{
 			return std::unexpected(std::format("cannot stop the running service: {}", stopped.error()));
 		}
 
-		auto activated = installer_->activate(release_id);
+		service_.on_stage("activate", release_id);
+		std::expected<void, std::string> activated;
+		if (replacing_active)
+		{
+			activated = installer_->replace_active(release_id, request_id);
+		}
+		else
+		{
+			activated = installer_->activate(release_id, true, request_id);
+		}
 		if (!activated)
 		{
+			auto visible = installer_->state();
+			if (!visible)
+			{
+				return std::unexpected(std::format("cannot activate '{}': {} (cannot check state: {})", release_id, activated.error(), visible.error()));
+			}
+			if (visible->active != before->active && visible->pending_readiness)
+			{
+				return recover(std::format("cannot commit activation of '{}': {}", release_id, activated.error()));
+			}
 			auto restored = start_active();
+			if (restored)
+			{
+				restored = await_ready();
+			}
 
-			return std::unexpected(std::format("cannot activate '{}': {}{}", release_id, activated.error(),
-											   restored ? " (previous release restarted)" : " (previous release did not restart)"));
+			return std::unexpected(std::format("cannot activate '{}': {} ({})", release_id, activated.error(),
+											   restored ? "previous release restarted" : std::format("previous release did not restart: {}", restored.error())));
 		}
 
-		auto launched = launch(release_id);
-		if (!launched)
+		auto completed = complete_activation(release_id);
+		if (!completed)
 		{
-			return std::unexpected(std::format("rolled back to '{}' but it did not start: {}", release_id, launched.error()));
+			return completed;
 		}
 
-		last_detail_ = std::format("rolled back to release '{}'", release_id);
+		restarts_.clear();
+		restart_pending_ = false;
+		watchdog_reverted_ = false;
+		if (source)
+		{
+			auto pruned = installer_->prune();
+			last_detail_ = std::format("applied release '{}'{}", release_id,
+									   pruned ? std::format(" (pruned {} old release(s))", *pruned) : std::format(" (prune failed: {})", pruned.error()));
+		}
+		else
+		{
+			last_detail_ = std::format("rolled back to release '{}'", release_id);
+		}
 
 		return {};
+	}
+
+	auto DeploymentEngine::confirm_redelivery(const std::string& release_id, const std::string& request_id) -> std::expected<void, std::string>
+	{
+		if (!installer_ || request_id.empty())
+		{
+			return std::unexpected("no recorded deployment request");
+		}
+		const auto current = installer_->state();
+		if (!current)
+		{
+			return std::unexpected(current.error());
+		}
+		if (current->request_id != request_id || current->active != release_id || current->pending_readiness || !running())
+		{
+			return std::unexpected("the interrupted deployment cannot be confirmed");
+		}
+		return await_ready();
 	}
 
 	auto DeploymentEngine::start_active(void) -> std::expected<void, std::string>
@@ -146,6 +286,12 @@ namespace Deploy
 		if (installer_ == nullptr || supervisor_ == nullptr)
 		{
 			return std::unexpected("deployment engine is not configured");
+		}
+
+		auto recovered = installer_->recover_interrupted();
+		if (!recovered)
+		{
+			return recovered;
 		}
 
 		auto current = installer_->state();
@@ -165,12 +311,50 @@ namespace Deploy
 			return std::unexpected(resumed.error());
 		}
 
-		if (handle_ != std::nullopt)
+		if (current->pending_readiness)
+		{
+			return complete_activation(current->active, current->restoring);
+		}
+		if (handle_)
 		{
 			return {};
 		}
+		return launch(current->active);
+	}
 
-		return launch(current.value().active);
+	auto DeploymentEngine::complete_activation(const std::string& release_id, bool restoring) -> std::expected<void, std::string>
+	{
+		if (!handle_)
+		{
+			auto launched = launch(release_id);
+			if (!launched)
+			{
+				if (restoring)
+				{
+					return std::unexpected(std::format("rolled back to '{}' but it did not start: {}", release_id, launched.error()));
+				}
+				return recover(std::format("cannot start '{}': {}", release_id, launched.error()));
+			}
+		}
+
+		auto ready = await_ready();
+		if (!ready)
+		{
+			if (restoring)
+			{
+				auto halted = stop();
+				return std::unexpected(std::format("rolled back to '{}' but recovery did not become ready: {}{}", release_id, ready.error(),
+												   halted ? "" : std::format(" (stop failed: {})", halted.error())));
+			}
+			return recover(std::format("'{}' did not become ready: {}", release_id, ready.error()));
+		}
+		auto confirmed = installer_->confirm_ready(release_id);
+		if (!confirmed)
+		{
+			return std::unexpected(std::format("cannot persist readiness of '{}': {}", release_id, confirmed.error()));
+		}
+		service_.on_stage("ready", release_id);
+		return {};
 	}
 
 	auto DeploymentEngine::resume(const std::string& release_id) -> std::expected<void, std::string>
@@ -186,6 +370,7 @@ namespace Deploy
 			return {};
 		}
 
+#ifndef _WIN32
 		auto identity = Process::boot_identity();
 		if (!identity)
 		{
@@ -199,9 +384,14 @@ namespace Deploy
 			return clear_record();
 		}
 
+#endif
 		auto taken = supervisor_->adopt(Process::ProcessHandle{ recorded.value().process_id, recorded.value().start_token });
 		if (!taken)
 		{
+			if (taken.error() != Process::kRecordedProcessGone)
+			{
+				return std::unexpected(std::format("cannot verify the recorded instance of '{}': {}", recorded->release_id, taken.error()));
+			}
 			last_detail_ = std::format("the recorded instance of '{}' is gone: {}", recorded.value().release_id, taken.error());
 
 			return clear_record();
@@ -245,22 +435,6 @@ namespace Deploy
 		return clear_record();
 	}
 
-	auto validate_release_relative_path(const std::string& path, const std::string& label) -> std::expected<void, std::string>
-	{
-		if (path.empty())
-		{
-			return std::unexpected(std::format("{} is empty", label));
-		}
-
-		const auto normalized = std::filesystem::path(path).lexically_normal();
-		if (normalized.has_root_path() || *normalized.begin() == "..")
-		{
-			return std::unexpected(std::format("{} '{}' must be a relative path inside the release directory", label, path));
-		}
-
-		return {};
-	}
-
 	auto DeploymentEngine::validate_service_executable(void) const -> std::expected<void, std::string>
 	{
 		if (service_.executable.empty())
@@ -268,7 +442,7 @@ namespace Deploy
 			return std::unexpected("service.executable is not configured — the agent does not know what to run");
 		}
 
-		return validate_release_relative_path(service_.executable, "service.executable");
+		return Storage::validate_relative_path(service_.executable, "service.executable");
 	}
 
 	auto DeploymentEngine::active_release_directory(void) const -> std::expected<std::string, std::string>
@@ -317,7 +491,16 @@ namespace Deploy
 		}
 
 		const auto& release_id = current.value().active;
+		if (!handle_)
+		{
+			auto resumed = resume(release_id);
+			if (!resumed)
+			{
+				return resumed;
+			}
+		}
 
+		service_.on_stage("stop", release_id);
 		auto stopped = stop();
 		if (!stopped)
 		{
@@ -334,6 +517,15 @@ namespace Deploy
 		if (!ready)
 		{
 			return std::unexpected(std::format("'{}' restarted but did not become ready: {}", release_id, ready.error()));
+		}
+
+		if (current->pending_readiness)
+		{
+			auto confirmed = installer_->confirm_ready(release_id);
+			if (!confirmed)
+			{
+				return std::unexpected(confirmed.error());
+			}
 		}
 
 		last_detail_ = std::format("restarted release '{}'", release_id);
@@ -356,12 +548,14 @@ namespace Deploy
 			return std::unexpected(std::format("cannot resolve release directory '{}': {}", release_id, error.message()));
 		}
 
-		const auto executable = release_root / service_.executable;
-		if (!std::filesystem::exists(executable, error))
+		auto resolved = Storage::regular_file(release_root, service_.executable);
+		if (!resolved)
 		{
-			return std::unexpected(std::format("executable '{}' is missing from the release", service_.executable));
+			return std::unexpected(resolved.error());
 		}
+		const auto& executable = *resolved;
 
+#ifndef _WIN32
 		const auto mode = std::filesystem::status(executable, error).permissions();
 		if (!error && (mode & std::filesystem::perms::owner_exec) == std::filesystem::perms::none)
 		{
@@ -372,6 +566,7 @@ namespace Deploy
 			}
 		}
 
+#endif
 		error.clear();
 
 		Process::ProcessStartOptions options;
@@ -384,31 +579,53 @@ namespace Deploy
 		}
 		options.working_directory = working_directory.string();
 
-		auto started = supervisor_->start(options);
-		if (!started)
-		{
-			return std::unexpected(started.error());
-		}
-
-		handle_ = started.value();
-
 		auto identity = Process::boot_identity();
 		if (!identity)
 		{
 			return std::unexpected(identity.error());
 		}
 
-		RuntimeRecord next;
-		next.release_id = release_id;
-		next.process_id = started.value().id;
-		next.start_token = started.value().start_token;
-		next.boot_identity = identity.value();
-
-		auto written = write_record(next);
-		if (!written)
+		options.unset_environment = { "AWS_ACCESS_KEY_ID",
+									  "AWS_SECRET_ACCESS_KEY",
+									  "AWS_SESSION_TOKEN",
+									  "AWS_SECURITY_TOKEN",
+									  "AWS_SHARED_CREDENTIALS_FILE",
+									  "AWS_CONFIG_FILE",
+									  "AWS_PROFILE",
+									  "AWS_DEFAULT_PROFILE",
+									  "AWS_WEB_IDENTITY_TOKEN_FILE",
+									  "AWS_ROLE_ARN",
+									  "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+									  "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+									  "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+									  "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE" };
+		bool published = false;
+		options.before_exec = [&](const Process::ProcessHandle& child) -> std::expected<void, std::string>
 		{
-			return std::unexpected(std::format("started '{}' but cannot record the running instance: {}", release_id, written.error()));
+			auto written = write_record(RuntimeRecord{ release_id, child.id, child.start_token, *identity });
+			if (!written)
+			{
+				return std::unexpected(std::format("cannot record the running instance of '{}': {}", release_id, written.error()));
+			}
+			published = true;
+			return {};
+		};
+		service_.on_stage("launch", release_id);
+		auto started = supervisor_->start(options);
+		if (!started)
+		{
+			if (published)
+			{
+				auto cleared = clear_record();
+				if (!cleared)
+				{
+					return std::unexpected(std::format("{} ({})", started.error(), cleared.error()));
+				}
+			}
+			return std::unexpected(started.error());
 		}
+
+		handle_ = *started;
 
 		return {};
 	}
@@ -420,40 +637,28 @@ namespace Deploy
 		std::error_code error;
 		if (!std::filesystem::exists(record_path(), error))
 		{
+			if (error)
+			{
+				return std::unexpected(std::format("cannot inspect runtime state: {}", error.message()));
+			}
 			return RuntimeRecord{};
 		}
 
-		std::ifstream source(record_path(), std::ios::binary);
-		if (!source.is_open())
+		auto parsed = Storage::read_json_object(record_path());
+		if (!parsed)
 		{
-			return std::unexpected(std::format("cannot open '{}'", record_path()));
+			if (!parsed.error().invalid_document)
+			{
+				return std::unexpected(parsed.error().message);
+			}
+			return unreadable_record(parsed.error().message);
 		}
-
-		std::ostringstream buffer;
-		buffer << source.rdbuf();
-		source.close();
-
-		boost::json::value parsed;
-		try
-		{
-			parsed = boost::json::parse(buffer.str());
-		}
-		catch (const std::exception& exception)
-		{
-			return unreadable_record(std::format("cannot parse '{}': {}", record_path(), exception.what()));
-		}
-
-		if (!parsed.is_object())
-		{
-			return unreadable_record(std::format("'{}' root is not a JSON object", record_path()));
-		}
-
-		const auto root = parsed.as_object();
+		const auto& root = *parsed;
 
 		RuntimeRecord loaded;
 		if (root.contains("release_id") && root.at("release_id").is_string())
 		{
-			loaded.release_id = root.at("release_id").as_string().c_str();
+			loaded.release_id = std::string(root.at("release_id").as_string());
 		}
 
 		if (root.contains("process_id") && root.at("process_id").is_int64())
@@ -468,7 +673,7 @@ namespace Deploy
 
 		if (root.contains("boot_identity") && root.at("boot_identity").is_string())
 		{
-			loaded.boot_identity = root.at("boot_identity").as_string().c_str();
+			loaded.boot_identity = std::string(root.at("boot_identity").as_string());
 		}
 
 		return loaded;
@@ -495,44 +700,22 @@ namespace Deploy
 		root["start_token"] = static_cast<int64_t>(next.start_token);
 		root["boot_identity"] = next.boot_identity;
 
-		const auto temporary = record_path() + ".tmp";
-		{
-			std::ofstream sink(temporary, std::ios::binary | std::ios::trunc);
-			if (!sink.is_open())
-			{
-				return std::unexpected(std::format("cannot write '{}'", temporary));
-			}
-
-			sink << boost::json::serialize(root);
-			sink.flush();
-			if (!sink.good())
-			{
-				return std::unexpected(std::format("cannot write '{}'", temporary));
-			}
-		}
-
-		std::error_code error;
-		std::filesystem::rename(temporary, record_path(), error);
-		if (error)
-		{
-			std::error_code ignored;
-			std::filesystem::remove(temporary, ignored);
-
-			return std::unexpected(std::format("cannot publish '{}': {}", record_path(), error.message()));
-		}
-
-		return {};
+		return Storage::write_json_object(record_path(), root);
 	}
 
 	auto DeploymentEngine::clear_record(void) const -> std::expected<void, std::string>
 	{
 		std::error_code error;
-		std::filesystem::remove(record_path(), error);
+		const auto removed = std::filesystem::remove(record_path(), error);
 		if (error)
 		{
 			return std::unexpected(std::format("cannot remove '{}': {}", record_path(), error.message()));
 		}
 
+		if (removed)
+		{
+			return Storage::sync_directory(installer_->options().service_root);
+		}
 		return {};
 	}
 
@@ -569,6 +752,10 @@ namespace Deploy
 		{
 			if (checker.evaluate() == Health::HealthState::Healthy)
 			{
+				if (!running())
+				{
+					return std::unexpected("the service exited before readiness was confirmed");
+				}
 				return {};
 			}
 
@@ -584,27 +771,38 @@ namespace Deploy
 			std::format("readiness not confirmed within {}s: {}", service_.startup_timeout.count(), checker.last_error().value_or("no successful probe")));
 	}
 
-	auto DeploymentEngine::recover(const std::string& reason) -> std::expected<void, std::string>
+	auto DeploymentEngine::restore_previous(void) -> std::expected<std::string, std::string>
 	{
 		auto stopped = stop();
 		if (!stopped)
 		{
-			return std::unexpected(std::format("{}; and the failed release did not stop: {}", reason, stopped.error()));
+			return std::unexpected(std::format("the failed release did not stop: {}", stopped.error()));
 		}
 
-		auto reverted = installer_->rollback();
+		auto reverted = installer_->rollback(true);
 		if (!reverted)
 		{
-			return std::unexpected(std::format("{}; and no rollback target exists: {}", reason, reverted.error()));
+			return std::unexpected(std::format("no rollback target exists: {}", reverted.error()));
 		}
 
-		auto launched = launch(reverted.value());
-		if (!launched)
+		service_.on_stage("restore", *reverted);
+		auto completed = complete_activation(*reverted, true);
+		if (!completed)
 		{
-			return std::unexpected(std::format("{}; rolled back to '{}' but it did not start: {}", reason, reverted.value(), launched.error()));
+			return std::unexpected(completed.error());
 		}
 
-		last_detail_ = std::format("{}; rolled back to '{}'", reason, reverted.value());
+		return *reverted;
+	}
+
+	auto DeploymentEngine::recover(const std::string& reason) -> std::expected<void, std::string>
+	{
+		auto reverted = restore_previous();
+		if (!reverted)
+		{
+			return std::unexpected(std::format("{}; {}", reason, reverted.error()));
+		}
+		last_detail_ = std::format("{}; rolled back to '{}' and confirmed readiness", reason, *reverted);
 
 		return std::unexpected(last_detail_);
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -87,6 +88,9 @@ func (r *fakeReceiver) Delete(_ context.Context, _ string, messages []queue.Mess
 func newService(t *testing.T, cfg *config.Config) (*Service, *fakePublisher, *fakeReceiver) {
 	t.Helper()
 
+	if cfg.ResultHistoryPath == "" {
+		cfg.ResultHistoryPath = filepath.Join(t.TempDir(), "results.json")
+	}
 	publisher := newFakePublisher()
 	receiver := &fakeReceiver{}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -110,7 +114,7 @@ func validDeploy() DeployRequest {
 	return DeployRequest{
 		ReleaseID: "rel_20260809",
 		Group:     "kiosk",
-		Artifacts: []models.Artifact{{InstallPath: "bin/app", SHA256: validHash, SizeBytes: 10}},
+		Artifacts: []models.Artifact{{InstallPath: "bin/app", DownloadURL: "https://s3.example/bin/app?X-Amz-Signature=test&X-Amz-Date=20261224T165000Z&X-Amz-Expires=3600", SHA256: validHash, SizeBytes: 10}},
 	}
 }
 
@@ -124,6 +128,9 @@ func TestDeployFansOutToTheWholeGroup(t *testing.T) {
 
 	if result.Targeted != 3 || result.Published != 3 {
 		t.Fatalf("targeted/published = %d/%d, want 3/3", result.Targeted, result.Published)
+	}
+	if result.ReleaseID != validDeploy().ReleaseID {
+		t.Fatalf("release_id = %q", result.ReleaseID)
 	}
 	if result.Command != models.CommandDownloadVersion {
 		t.Errorf("command = %q, want %q", result.Command, models.CommandDownloadVersion)
@@ -192,6 +199,9 @@ func TestDeployRejectsInvalidRequests(t *testing.T) {
 		"drive letter":         func(r *DeployRequest) { r.Artifacts[0].InstallPath = "C:/app.exe" },
 		"backslash":            func(r *DeployRequest) { r.Artifacts[0].InstallPath = `bin\app` },
 		"parent reference":     func(r *DeployRequest) { r.Artifacts[0].InstallPath = "bin/../../etc/passwd" },
+		"missing signed URL":   func(r *DeployRequest) { r.Artifacts[0].DownloadURL = "" },
+		"unsigned URL":         func(r *DeployRequest) { r.Artifacts[0].DownloadURL = "https://s3.example/bin/app" },
+		"local file":           func(r *DeployRequest) { r.Artifacts[0].DownloadURL = "file:///tmp/app" },
 		"short hash":           func(r *DeployRequest) { r.Artifacts[0].SHA256 = "abc123" },
 		"non-hex hash":         func(r *DeployRequest) { r.Artifacts[0].SHA256 = strings.Repeat("z", 64) },
 	}
@@ -346,6 +356,9 @@ func TestResultsDecodesReports(t *testing.T) {
 	receiver.messages = []queue.Message{
 		{ID: "1", Body: `{"device_id":"pc-001","group":"kiosk","command":"current_status","success":true,"detail":"ok"}`},
 		{ID: "2", Body: "this is not json"},
+		{ID: "3", Body: `{"device_id":"pc-001","command":"current_status"}`},
+		{ID: "4", Body: `{"device_id":"pc-001","command":"current_status","success":null}`},
+		{ID: "5", Body: `{"device_id":"pc-002","command":"current_status","success":false}`},
 	}
 
 	batch, err := svc.Results(context.Background())
@@ -353,17 +366,17 @@ func TestResultsDecodesReports(t *testing.T) {
 		t.Fatalf("Results: %v", err)
 	}
 
-	if batch.Count != 1 || len(batch.Reports) != 1 {
-		t.Fatalf("count = %d, want 1", batch.Count)
+	if batch.Count != 2 || len(batch.Reports) != 2 || !batch.Reports[0].Success || batch.Reports[1].Success {
+		t.Fatalf("unexpected reports: %+v", batch)
 	}
-	if batch.Skipped != 1 {
-		t.Errorf("skipped = %d, want 1", batch.Skipped)
+	if batch.Skipped != 3 {
+		t.Errorf("skipped = %d, want 3", batch.Skipped)
 	}
 	if batch.Reports[0].DeviceID != "pc-001" {
 		t.Errorf("device_id = %q", batch.Reports[0].DeviceID)
 	}
-	if len(receiver.deleted) != 2 {
-		t.Errorf("acknowledged %d messages, want 2", len(receiver.deleted))
+	if len(receiver.deleted) != len(receiver.messages) {
+		t.Errorf("acknowledged %d messages, want %d", len(receiver.deleted), len(receiver.messages))
 	}
 }
 
@@ -497,5 +510,41 @@ func TestPublishedEnvelopeOmitsAnEmptyTargetGroup(t *testing.T) {
 	}
 	if envelope.TargetGroup != "" {
 		t.Errorf("target_group = %q, want empty", envelope.TargetGroup)
+	}
+}
+
+func TestUpdateConfigurationRequiresValuesObject(t *testing.T) {
+	for _, value := range []string{"null", "[]", "true", "0", `"invalid"`} {
+		svc, publisher, _ := newService(t, fleet(1))
+		request := CommandRequest{Command: models.CommandUpdateConfiguration, Payload: json.RawMessage(`{"path":"app.json","values":` + value + `}`)}
+		if _, err := svc.Command(context.Background(), request); !errors.Is(err, apierr.ErrBadRequest) || len(publisher.sent) != 0 {
+			t.Fatalf("values = %s, sent = %d, err = %v", value, len(publisher.sent), err)
+		}
+	}
+}
+
+func TestCommandRejectsOversizedEncodedEnvelopeBeforeSending(t *testing.T) {
+	svc, publisher, _ := newService(t, fleet(2))
+	payload := json.RawMessage(`{"path":"app.json","values":{"key":"` + strings.Repeat("&", maxMessageBytes/5) + `"}}`)
+	_, err := svc.Command(context.Background(), CommandRequest{Command: models.CommandUpdateConfiguration, Payload: payload})
+	var problem *apierr.Error
+	if !errors.As(err, &problem) || problem.Code != apierr.CodeTooLarge || len(publisher.sent) != 0 {
+		t.Fatalf("oversized message: %v, sent %d", err, len(publisher.sent))
+	}
+}
+
+func TestEncodedEnvelopeMustBeReadableAtTheAgentDepthLimit(t *testing.T) {
+	for _, depth := range []int{32, 33} {
+		svc, publisher, _ := newService(t, fleet(1))
+		levels := depth - 3
+		values := `{"key":` + strings.Repeat("[", levels) + `"[]{}"` + strings.Repeat("]", levels) + `}`
+		payload := json.RawMessage(`{"path":"app.json","values":` + values + `}`)
+		_, err := svc.Command(context.Background(), CommandRequest{Command: models.CommandUpdateConfiguration, Payload: payload})
+		if depth == 32 && (err != nil || len(publisher.sent) != 1) {
+			t.Fatalf("accepted depth: %v sent %d", err, len(publisher.sent))
+		}
+		if depth == 33 && (!errors.Is(err, apierr.ErrBadRequest) || len(publisher.sent) != 0) {
+			t.Fatalf("excess depth: %v sent %d", err, len(publisher.sent))
+		}
 	}
 }

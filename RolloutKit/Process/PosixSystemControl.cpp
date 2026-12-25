@@ -1,5 +1,7 @@
 #include "PosixSystemControl.h"
 
+#include "PosixExec.h"
+
 #include <cerrno>
 #include <cstring>
 #include <format>
@@ -13,7 +15,6 @@ namespace Process
 {
 	namespace
 	{
-		constexpr int kExecFailedExitCode = 127;
 
 		const char* const kShutdownCandidates[] = { "/sbin/shutdown", "/usr/sbin/shutdown", "/bin/shutdown" };
 
@@ -82,9 +83,7 @@ namespace Process
 
 			::execv(arguments[0], arguments);
 
-			const int reason = errno;
-			(void)::write(report[1], &reason, sizeof(reason));
-			::_exit(kExecFailedExitCode);
+			report_exec_failure(report[1]);
 		}
 
 		::close(report[1]);

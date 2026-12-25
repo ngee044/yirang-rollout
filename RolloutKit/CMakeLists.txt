@@ -1,3 +1,6 @@
+add_subdirectory(Contract)
+add_subdirectory(Storage)
+add_subdirectory(AwsRuntime)
 add_subdirectory(Artifact)
 add_subdirectory(Messaging)
 add_subdirectory(Process)

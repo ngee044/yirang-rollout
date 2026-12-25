@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include "TemporaryDirectory.h"
+
 #include "ReleaseManifest.h"
 
 #include <algorithm>
@@ -8,7 +10,6 @@
 #include <fstream>
 #include <string>
 #include <vector>
-#include <random>
 
 using namespace Release;
 
@@ -19,44 +20,7 @@ namespace
 
 	auto fixed_time(void) -> std::chrono::system_clock::time_point { return std::chrono::system_clock::from_time_t(1700000000); }
 
-	class TemporaryTree
-	{
-	public:
-		TemporaryTree(void)
-		{
-			static int sequence = 0;
-			static const auto token = std::to_string(std::random_device{}());
-			root_ = std::filesystem::temp_directory_path() / ("yirang-release-test-" + token + "-" + std::to_string(++sequence));
-
-			std::error_code error;
-			std::filesystem::create_directories(root_, error);
-		}
-
-		~TemporaryTree(void)
-		{
-			std::error_code error;
-			std::filesystem::remove_all(root_, error);
-		}
-
-		auto write(const std::string& relative, const std::string& contents) -> std::string
-		{
-			const auto path = root_ / relative;
-
-			std::error_code error;
-			std::filesystem::create_directories(path.parent_path(), error);
-
-			std::ofstream stream(path, std::ios::binary);
-			stream << contents;
-			stream.close();
-
-			return path.string();
-		}
-
-		auto path(const std::string& relative) const -> std::string { return (root_ / relative).string(); }
-
-	private:
-		std::filesystem::path root_;
-	};
+	using TemporaryTree = TestSupport::TemporaryDirectory;
 }
 
 TEST(ReleaseManifestTest, FileSha256MatchesKnownValues)
@@ -197,4 +161,35 @@ TEST(ReleaseManifestTest, ReleaseIdsRemainUniqueAtTheSameTimestamp)
 		EXPECT_EQ(std::find(identifiers.begin(), identifiers.end(), generated.value()), identifiers.end());
 		identifiers.push_back(generated.value());
 	}
+}
+
+TEST(ReleaseManifestTest, RejectsAmbiguousPortableFilenamesBeforeUpload)
+{
+	TemporaryTree tree;
+	const auto first = tree.write("one/App.exe", "a");
+	const auto second = tree.write("two/app.exe", "b");
+	EXPECT_FALSE(ReleaseManifest::build({ first, second }, "v1", fixed_time()).has_value());
+	EXPECT_FALSE(ReleaseManifest::build({ tree.write(".yirang-checksums.json", "a") }, "v1", fixed_time()).has_value());
+	EXPECT_FALSE(ReleaseManifest::build({ first }, ".retired-owner", fixed_time()).has_value());
+}
+
+TEST(ReleaseManifestTest, RejectsNullBytesAndAmbiguousReissuedPaths)
+{
+	for (const auto& key : { "release_id", "created_at", "install_path", "sha256" })
+	{
+		TemporaryTree tree;
+		auto manifest = ReleaseManifest::build({ tree.write("app", "x") }, "v1", fixed_time());
+		ASSERT_TRUE(manifest.has_value());
+		auto json = ReleaseManifest::serialize(*manifest);
+		const auto field = std::string("\"") + key + "\":\"";
+		const auto start = json.find(field);
+		ASSERT_NE(start, std::string::npos);
+		json.insert(json.find('"', start + field.size()), R"(\u0000extra)");
+		EXPECT_FALSE(ReleaseManifest::parse(json).has_value()) << key;
+	}
+	TemporaryTree tree;
+	auto manifest = ReleaseManifest::build({ tree.write("App", "x"), tree.write("lib", "b") }, "v1", fixed_time());
+	ASSERT_TRUE(manifest.has_value());
+	manifest->artifacts.back().install_path = "app/sub";
+	EXPECT_FALSE(ReleaseManifest::parse(ReleaseManifest::serialize(*manifest)).has_value());
 }

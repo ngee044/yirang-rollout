@@ -23,7 +23,11 @@ namespace YirangAgent
 			return std::unexpected("agent message root is not a JSON object");
 		}
 
-		const auto root = parsed.as_object();
+		const auto& root = parsed.as_object();
+		if (root.contains("device_id") && root.contains("success") && root.contains("detail"))
+		{
+			return std::unexpected("a result report is not an agent command");
+		}
 
 		if (!root.contains("command") || !root.at("command").is_string())
 		{
@@ -31,9 +35,9 @@ namespace YirangAgent
 		}
 
 		AgentMessage message;
-		message.command = root.at("command").as_string().c_str();
+		message.command = std::string(root.at("command").as_string());
 
-		if (message.command.empty())
+		if (message.command.empty() || message.command.find('\0') != std::string::npos)
 		{
 			return std::unexpected("agent message field 'command' is empty");
 		}
@@ -41,21 +45,30 @@ namespace YirangAgent
 		if (root.contains("payload"))
 		{
 			const auto& payload = root.at("payload");
-			message.payload = payload.is_string() ? std::string(payload.as_string().c_str()) : boost::json::serialize(payload);
+			message.payload = payload.is_string() ? std::string(payload.as_string()) : boost::json::serialize(payload);
 		}
 		else
 		{
 			message.payload = "{}";
 		}
 
-		if (root.contains("target_group") && root.at("target_group").is_string())
+		if (root.contains("target_group") && (!root.at("target_group").is_string() || root.at("target_group").as_string().find('\0') != boost::json::string::npos))
 		{
-			message.target_group = root.at("target_group").as_string().c_str();
+			return std::unexpected("agent message field 'target_group' must be a string without null bytes");
+		}
+		if (root.contains("target_group"))
+		{
+			message.target_group = std::string(root.at("target_group").as_string());
 		}
 
-		if (root.contains("reply_queue_url") && root.at("reply_queue_url").is_string())
+		if (root.contains("reply_queue_url")
+			&& (!root.at("reply_queue_url").is_string() || root.at("reply_queue_url").as_string().find('\0') != boost::json::string::npos))
 		{
-			message.reply_queue_url = root.at("reply_queue_url").as_string().c_str();
+			return std::unexpected("agent message field 'reply_queue_url' must be a string without null bytes");
+		}
+		if (root.contains("reply_queue_url"))
+		{
+			message.reply_queue_url = std::string(root.at("reply_queue_url").as_string());
 		}
 
 		return message;

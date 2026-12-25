@@ -22,7 +22,6 @@ namespace DeployCli
 
 		auto load_warning(void) const -> std::optional<std::string>;
 
-		auto root_path(void) const -> std::string;
 		auto app_title(void) const -> std::string;
 
 		auto control_plane_url(void) const -> std::string;
@@ -58,6 +57,7 @@ namespace DeployCli
 
 		std::string root_path_;
 		std::string config_path_;
+		std::expected<void, std::string> loaded_;
 		std::string app_title_;
 
 		std::string control_plane_url_;

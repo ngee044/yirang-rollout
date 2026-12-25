@@ -137,3 +137,11 @@ func From(err error) *Error {
 	}
 	return &Error{Code: CodeInternal, Message: "internal error", Status: http.StatusInternalServerError, cause: err}
 }
+
+func MessageTooLarge(limit int) *Error {
+	return &Error{
+		Code:    CodeTooLarge,
+		Message: fmt.Sprintf("encoded queue message must not exceed %d bytes", limit),
+		Status:  http.StatusRequestEntityTooLarge,
+	}
+}

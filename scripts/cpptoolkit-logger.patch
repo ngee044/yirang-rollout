@@ -1,0 +1,96 @@
+--- a/Logger.cpp
++++ b/Logger.cpp
+@@ -26,7 +26,7 @@
+ 		, max_lines_(10000)
+ 		, file_backup_mode_(false)
+ 	{
+-		locale_mode(std::locale(""));
++		locale_mode(std::locale::classic());
+ 		log_root_ = std::format("{}/", std::filesystem::current_path().string());
+ 
+ 		log_types_ = std::max(file_mode_.load(), console_mode_.load());
+@@ -478,38 +478,35 @@
+ 			return previous_check_flag;
+ 		}
+ 
+-		std::filesystem::path targetDir(log_root_);
+-		if (std::filesystem::exists(log_root_) != true)
+-		{
+-			return previous_check_flag;
+-		}
+-
+-		std::string extension;
+-		std::chrono::system_clock::time_point file_time;
+-		std::filesystem::directory_iterator iterator(targetDir), endItr;
+-
+-		for (; iterator != endItr; ++iterator)
+-		{
+-			if (std::filesystem::is_regular_file(iterator->path()) != true)
++		const auto prefix = log_name_ + "_";
++		const auto now_file = std::filesystem::file_time_type::clock::now();
++		std::error_code error;
++		for (std::filesystem::directory_iterator entry(log_root_, error); !error && entry != std::filesystem::directory_iterator{}; entry.increment(error))
++		{
++			const auto name = entry->path().filename().string();
++			if (!name.starts_with(prefix) || !name.ends_with(".log") || name.size() != prefix.size() + 14)
+ 			{
+ 				continue;
+ 			}
+-
+-			if (iterator->path().extension().string().compare(".log") != 0)
++			auto date = name.substr(prefix.size(), 10);
++			if (date[4] != '-' || date[7] != '-')
+ 			{
+ 				continue;
+ 			}
+-
+-			auto hours = std::chrono::duration_cast<std::chrono::hours>(std::chrono::system_clock::now().time_since_epoch()
+-																		- std::filesystem::last_write_time(iterator->path().string()).time_since_epoch());
+-
+-			if ((hours.count() / 24) > life_cycle_period_.load())
+-			{
+-				std::filesystem::remove(iterator->path());
+-			}
+-		}
+-
+-		return std::format("{:%Y-%m-%d}", std::chrono::system_clock::now());
++			date[4] = date[7] = '0';
++			std::error_code inspect;
++			if (date.find_first_not_of("0123456789") != std::string::npos || !std::filesystem::is_regular_file(entry->symlink_status(inspect)))
++			{
++				continue;
++			}
++			const auto modified = entry->last_write_time(inspect);
++			if (!inspect && std::chrono::duration_cast<std::chrono::days>(now_file - modified).count() > life_cycle_period_.load())
++			{
++				std::filesystem::remove(entry->path(), inspect);
++			}
++		}
++
++		return current;
+ 	}
+ 
+ #pragma region Handle
+--- a/Log.cpp
++++ b/Log.cpp
+@@ -19,6 +19,6 @@
+ 		: log_type_(type)
++		, datetime_format_("{:%Y-%m-%d %H:%M:%S}.{:03}{:03}")
+ 		, time_point_(std::chrono::system_clock::now())
++		, end_time_flag_(std::chrono::high_resolution_clock::now())
+ 		, start_time_flag_(time)
+-		, end_time_flag_(std::chrono::high_resolution_clock::now())
+-		, datetime_format_("{:%Y-%m-%d %H:%M:%S}.{:03}{:03}")
+ 	{
+@@ -51,3 +51,4 @@
+ 		const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(base_time).count() % 1000;
+-		const auto datetime_str = std::vformat(datetime_format_, std::make_format_args(time_point_, milliseconds, microseconds));
++		const auto seconds = std::chrono::floor<std::chrono::seconds>(time_point_);
++		const auto datetime_str = std::vformat(datetime_format_, std::make_format_args(seconds, milliseconds, microseconds));
+ 
+@@ -80,3 +81,4 @@
+ 		const auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(base_time).count() % 1000;
+-		const auto datetime_str = std::vformat(datetime_format_, std::make_format_args(time_point_, milliseconds, microseconds));
++		const auto seconds = std::chrono::floor<std::chrono::seconds>(time_point_);
++		const auto datetime_str = std::vformat(datetime_format_, std::make_format_args(seconds, milliseconds, microseconds));
+ 

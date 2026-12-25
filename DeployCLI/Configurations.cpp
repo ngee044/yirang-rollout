@@ -1,5 +1,6 @@
 #include "Configurations.h"
 
+#include "ConfigurationReader.h"
 #include "Converter.h"
 #include "File.h"
 
@@ -78,8 +79,6 @@ namespace DeployCli
 		validate_configuration();
 	}
 
-	auto Configurations::root_path(void) const -> std::string { return root_path_; }
-
 	auto Configurations::app_title(void) const -> std::string { return app_title_; }
 
 	auto Configurations::control_plane_url(void) const -> std::string { return control_plane_url_; }
@@ -122,6 +121,11 @@ namespace DeployCli
 
 	auto Configurations::validate_required(void) const -> std::expected<void, std::string>
 	{
+		if (!loaded_)
+		{
+			return loaded_;
+		}
+
 		if (control_plane_url_.empty())
 		{
 			return std::unexpected("control_plane_url is required (set it in the configuration file or pass --control_plane_url)");
@@ -162,20 +166,20 @@ namespace DeployCli
 		}
 		catch (const std::exception& exception)
 		{
-			load_warning_ = std::format("cannot open configuration file (defaults applied): {}", exception.what());
+			load_warning_ = std::format("cannot open configuration file: {}", exception.what());
 			return;
 		}
 
 		if (!opened)
 		{
-			load_warning_ = std::format("cannot open configuration file (defaults applied): {}", config_path_);
+			load_warning_ = std::format("cannot open configuration file: {}", config_path_);
 			return;
 		}
 
 		auto source_data = source.read_bytes();
 		if (!source_data)
 		{
-			load_warning_ = std::format("cannot read configuration file (defaults applied): {}", source_data.error());
+			loaded_ = std::unexpected(std::format("cannot read configuration file: {}", source_data.error()));
 			return;
 		}
 
@@ -186,75 +190,33 @@ namespace DeployCli
 		}
 		catch (const std::exception& exception)
 		{
-			load_warning_ = std::format("cannot parse configuration file (defaults applied): {}", exception.what());
+			loaded_ = std::unexpected(std::format("cannot parse configuration file: {}", exception.what()));
 			return;
 		}
 
 		if (!parsed_value.is_object())
 		{
-			load_warning_ = "configuration root is not a JSON object (defaults applied)";
+			loaded_ = std::unexpected("configuration root is not a JSON object");
 			return;
 		}
 
-		auto message = parsed_value.as_object();
-
-		auto read_string = [&message](const char* key, std::string& target) -> void
-		{
-			if (message.contains(key) && message.at(key).is_string())
-			{
-				target = message.at(key).as_string().c_str();
-			}
-		};
-		auto read_int = [&message](const char* key, int& target) -> void
-		{
-			if (message.contains(key) && message.at(key).is_int64())
-			{
-				target = (int)message.at(key).as_int64();
-			}
-		};
-
-		auto read_bool = [&message](const char* key, bool& target) -> void
-		{
-			if (message.contains(key) && message.at(key).is_bool())
-			{
-				target = message.at(key).as_bool();
-			}
-		};
-
-		auto read_string_array = [&message](const char* key, std::vector<std::string>& target) -> void
-		{
-			if (!message.contains(key) || !message.at(key).is_array())
-			{
-				return;
-			}
-
-			target.clear();
-			for (const auto& element : message.at(key).as_array())
-			{
-				if (element.is_string())
-				{
-					target.push_back(element.as_string().c_str());
-				}
-			}
-		};
-
-		read_string("app_title", app_title_);
-		read_string("control_plane_url", control_plane_url_);
-		read_string("api_token", api_token_);
-		read_int("request_timeout_seconds", request_timeout_seconds_);
-		read_string("output_format", output_format_);
-
-		read_string_array("upload_file_list", upload_file_list_);
-		read_string("target_group", target_group_);
-		read_string("s3_bucket", s3_bucket_);
-		read_string("s3_region", s3_region_);
-		read_string("s3_endpoint", s3_endpoint_);
-		read_bool("allow_insecure_tls", allow_insecure_tls_);
-
-		read_string("log_root_path", log_root_path_);
-		read_int("write_console_log", write_console_log_);
-		read_int("write_file_log", write_file_log_);
-		read_int("write_interval", write_interval_);
+		Storage::ConfigurationReader reader(parsed_value.as_object());
+		reader.read("app_title", app_title_);
+		reader.read("control_plane_url", control_plane_url_);
+		reader.read("api_token", api_token_);
+		reader.read("request_timeout_seconds", request_timeout_seconds_);
+		reader.read("output_format", output_format_);
+		reader.read("upload_file_list", upload_file_list_);
+		reader.read("target_group", target_group_);
+		reader.read("s3_bucket", s3_bucket_);
+		reader.read("s3_region", s3_region_);
+		reader.read("s3_endpoint", s3_endpoint_);
+		reader.read("allow_insecure_tls", allow_insecure_tls_);
+		reader.read("log_root_path", log_root_path_);
+		reader.read("write_console_log", write_console_log_);
+		reader.read("write_file_log", write_file_log_);
+		reader.read("write_interval", write_interval_);
+		loaded_ = reader.result();
 	}
 
 	auto Configurations::parse(const ArgumentParser& arguments) -> void

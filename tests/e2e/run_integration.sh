@@ -1,11 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 export LC_ALL=C
+export no_proxy=127.0.0.1 NO_PROXY=127.0.0.1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
-LOG_FILE="$BUILD_DIR/e2e-integration.log"
+LOG_FILE="${YIRANG_E2E_INTEGRATION_LOG:-$BUILD_DIR/e2e-integration.log}"
 JOBS="${YIRANG_E2E_JOBS:-8}"
 
 if [ ! -f "$BUILD_DIR/CTestTestfile.cmake" ]; then
@@ -13,14 +14,17 @@ if [ ! -f "$BUILD_DIR/CTestTestfile.cmake" ]; then
 	exit 1
 fi
 
-"$SCRIPT_DIR/stack.sh" up
+if [ "${YIRANG_E2E_EXTERNAL_STACK:-0}" != "1" ]; then
+	"$SCRIPT_DIR/stack.sh" up
+fi
 
-eval "$("$SCRIPT_DIR/stack.sh" env)"
+exports="$("$SCRIPT_DIR/stack.sh" env)"
+eval "$exports"
 
 echo "[run_integration.sh] S3  = $YIRANG_TEST_S3_ENDPOINT (bucket $YIRANG_TEST_S3_BUCKET)"
 echo "[run_integration.sh] SQS = $YIRANG_TEST_SQS_QUEUE_URL"
 
-if ! (cd "$BUILD_DIR" && ctest --output-on-failure -j "$JOBS") > "$LOG_FILE" 2>&1; then
+if ! (cd "$BUILD_DIR" && ctest --no-tests=error --output-on-failure -j "$JOBS") > "$LOG_FILE" 2>&1; then
 	echo "[run_integration.sh] ctest 실패 — 마지막 60줄:" >&2
 	tail -60 "$LOG_FILE" >&2
 	exit 1

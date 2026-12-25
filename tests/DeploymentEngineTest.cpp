@@ -1,14 +1,19 @@
 #include <gtest/gtest.h>
 
+#include "TemporaryDirectory.h"
+
 #include "DeploymentEngine.h"
-#include "PosixProcessSupervisor.h"
+#include "ReleaseManifest.h"
+#include "NativeProcess.h"
+#ifdef _WIN32
+#include "WindowsFixture.h"
+#endif
 
 #include <boost/json.hpp>
 
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -25,13 +30,21 @@ namespace
 		{
 			started_.push_back(options.executable_path);
 
-			if (fail_start_)
+			if (fail_start_ || fail_start_number_ == started_.size())
 			{
 				return std::unexpected("start refused");
 			}
 
 			Process::ProcessHandle handle{ ++next_id_, static_cast<uint64_t>(next_id_) + 1000 };
-			state_.insert({ handle.id, alive_after_start_ ? Process::ProcessState::Running : Process::ProcessState::Exited });
+			if (options.before_exec)
+			{
+				auto recorded = options.before_exec(handle);
+				if (!recorded)
+				{
+					return std::unexpected(recorded.error());
+				}
+			}
+			state_.insert({ handle.id, alive_after_start_ && exit_start_number_ != started_.size() ? Process::ProcessState::Running : Process::ProcessState::Exited });
 			token_.insert({ handle.id, handle.start_token });
 
 			return handle;
@@ -40,17 +53,21 @@ namespace
 		auto adopt(const Process::ProcessHandle& handle) -> std::expected<Process::ProcessHandle, std::string> override
 		{
 			adopted_.push_back(handle.id);
+			if (fail_adopt_)
+			{
+				return std::unexpected("cannot inspect running instance");
+			}
 
 			auto recorded = token_.find(handle.id);
 			if (recorded == token_.end() || recorded->second != handle.start_token)
 			{
-				return std::unexpected("process is not the recorded instance");
+				return std::unexpected(Process::kRecordedProcessGone);
 			}
 
 			auto living = state_.find(handle.id);
 			if (living == state_.end() || living->second != Process::ProcessState::Running)
 			{
-				return std::unexpected("process does not exist");
+				return std::unexpected(Process::kRecordedProcessGone);
 			}
 
 			return handle;
@@ -84,9 +101,15 @@ namespace
 		auto stopped(void) const -> std::vector<int64_t> { return stopped_; }
 		auto adopted(void) const -> std::vector<int64_t> { return adopted_; }
 
+		auto fail_adopt(void) -> void { fail_adopt_ = true; }
 		auto fail_start(void) -> void { fail_start_ = true; }
 		auto fail_stop(void) -> void { fail_stop_ = true; }
 
+		auto fail_next_start(void) -> void { fail_start_number_ = started_.size() + 1; }
+		auto exit_on_next_start(void) -> void { exit_start_number_ = started_.size() + 1; }
+
+		auto terminate_current(void) -> void { state_[next_id_] = Process::ProcessState::Signaled; }
+		auto uncertain(void) -> void { state_[next_id_] = Process::ProcessState::Unknown; }
 		auto exit_immediately(void) -> void { alive_after_start_ = false; }
 
 		auto already_running(int64_t id, uint64_t token) -> void
@@ -108,37 +131,23 @@ namespace
 		std::vector<int64_t> adopted_;
 
 		int64_t next_id_{ 0 };
+		bool fail_adopt_{ false };
+		size_t fail_start_number_{ 0 };
+		size_t exit_start_number_{ 0 };
 		bool fail_start_{ false };
 		bool fail_stop_{ false };
 		bool alive_after_start_{ true };
 	};
 
-	class TemporaryTree
+	class TemporaryTree : public TestSupport::TemporaryDirectory
 	{
 	public:
-		TemporaryTree(void)
-		{
-			static int sequence = 0;
-			static const auto token = std::to_string(std::random_device{}());
-
-			root_ = std::filesystem::temp_directory_path() / ("yirang-deploy-test-" + token + "-" + std::to_string(++sequence));
-			std::filesystem::create_directories(root_ / "service");
-		}
-
-		~TemporaryTree(void)
-		{
-			std::error_code ignored;
-			std::filesystem::remove_all(root_, ignored);
-		}
-
-		TemporaryTree(const TemporaryTree&) = delete;
-		auto operator=(const TemporaryTree&) -> TemporaryTree& = delete;
-
-		auto service_root(void) const -> std::string { return (root_ / "service").string(); }
+		TemporaryTree(void) { std::filesystem::create_directories(root() / "service"); }
+		auto service_root(void) const -> std::string { return (root() / "service").string(); }
 
 		auto stage(const std::string& release_id, const std::string& executable = "app.exe") const -> std::string
 		{
-			const auto directory = root_ / "cache" / release_id;
+			const auto directory = root() / "cache" / release_id;
 			std::filesystem::create_directories(directory);
 
 			std::ofstream stream(directory / executable, std::ios::binary);
@@ -147,9 +156,6 @@ namespace
 
 			return directory.string();
 		}
-
-	private:
-		std::filesystem::path root_;
 	};
 
 	auto record_path(const TemporaryTree& tree) -> std::filesystem::path { return std::filesystem::path(tree.service_root()) / "runtime.json"; }
@@ -172,29 +178,7 @@ namespace
 		sink << boost::json::serialize(root);
 	}
 
-	auto deletion_is_enforced(void) -> bool
-	{
-		static const auto token = std::to_string(std::random_device{}());
-
-		const auto probe = std::filesystem::temp_directory_path() / ("yirang-deploy-perm-probe-" + token);
-
-		std::error_code ignored;
-		std::filesystem::remove_all(probe, ignored);
-		std::filesystem::create_directories(probe);
-
-		std::ofstream(probe / "locked.txt") << "locked";
-		std::filesystem::permissions(probe, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec, ignored);
-
-		std::error_code error;
-		std::filesystem::remove(probe / "locked.txt", error);
-
-		const bool enforced = static_cast<bool>(error);
-
-		std::filesystem::permissions(probe, std::filesystem::perms::owner_all, std::filesystem::perm_options::add, ignored);
-		std::filesystem::remove_all(probe, ignored);
-
-		return enforced;
-	}
+	using TestSupport::deletion_is_enforced;
 
 	struct Fixture
 	{
@@ -203,13 +187,13 @@ namespace
 		std::shared_ptr<DeploymentEngine> engine;
 	};
 
-	auto make_fixture(const TemporaryTree& tree, const std::string& executable = "app.exe") -> Fixture
+	auto make_fixture(const TemporaryTree& tree, const std::string& executable = "app.exe", bool verified = false, ServiceSpec service = {}) -> Fixture
 	{
 		Install::InstallOptions install_options;
 		install_options.service_root = tree.service_root();
 		install_options.keep_previous_releases = 2;
+		install_options.require_verified_download = verified;
 
-		ServiceSpec service;
 		service.executable = executable;
 		service.stop_timeout = std::chrono::seconds(1);
 		service.startup_timeout = std::chrono::seconds(2);
@@ -243,7 +227,8 @@ TEST(DeploymentEngineTest, ApplyInstallsActivatesAndStartsTheRelease)
 	EXPECT_EQ(state.value().active, "rel_1");
 
 	ASSERT_EQ(fixture.supervisor->started().size(), 1u);
-	EXPECT_NE(fixture.supervisor->started().at(0).find("releases/rel_1/app.exe"), std::string::npos) << fixture.supervisor->started().at(0);
+	EXPECT_NE(std::filesystem::path(fixture.supervisor->started().at(0)).generic_string().find("releases/rel_1/app.exe"), std::string::npos)
+		<< fixture.supervisor->started().at(0);
 	EXPECT_TRUE(fixture.engine->running());
 	EXPECT_NE(fixture.engine->last_detail().find("rel_1"), std::string::npos);
 }
@@ -451,7 +436,7 @@ TEST(DeploymentEngineTest, RollbackRestartsTheActiveReleaseWhenActivationFails)
 	EXPECT_NE(reverted.error().find("previous release restarted"), std::string::npos) << reverted.error();
 	EXPECT_TRUE(fixture.engine->running());
 	ASSERT_EQ(fixture.supervisor->started().size(), 3u);
-	EXPECT_NE(fixture.supervisor->started().back().find("releases/rel_2/app.exe"), std::string::npos);
+	EXPECT_NE(std::filesystem::path(fixture.supervisor->started().back()).generic_string().find("releases/rel_2/app.exe"), std::string::npos);
 
 	const auto state = fixture.installer->state();
 	ASSERT_TRUE(state.has_value());
@@ -485,11 +470,16 @@ TEST(DeploymentEngineTest, StartActiveRunsWithRelativeServiceAndWorkingDirectori
 	{
 		SCOPED_TRACE(explicit_working_directory);
 		TemporaryTree tree;
+#ifdef _WIN32
+		const auto source = tree.stage("rel_1");
+		std::filesystem::copy_file(TestSupport::fixture_path(), std::filesystem::path(source) / "app.exe", std::filesystem::copy_options::overwrite_existing);
+#else
 		const auto source = tree.stage("rel_1", "app.sh");
 		{
 			std::ofstream script(std::filesystem::path(source) / "app.sh", std::ios::trunc);
 			script << "#!/bin/sh\nprintf ready > started.txt\nexec /bin/sleep 30\n";
 		}
+#endif
 
 		Install::InstallOptions install_options;
 		install_options.service_root = std::filesystem::relative(tree.service_root()).string();
@@ -498,13 +488,18 @@ TEST(DeploymentEngineTest, StartActiveRunsWithRelativeServiceAndWorkingDirectori
 		ASSERT_TRUE(installer->activate("rel_1").has_value());
 
 		ServiceSpec service;
+#ifdef _WIN32
+		service.executable = "app.exe";
+		service.arguments = { "mark" };
+#else
 		service.executable = "app.sh";
+#endif
 		service.stop_timeout = std::chrono::seconds(1);
 		if (explicit_working_directory)
 		{
 			service.working_directory = install_options.service_root;
 		}
-		auto supervisor = std::make_shared<Process::PosixProcessSupervisor>();
+		auto supervisor = std::make_shared<Process::NativeProcessSupervisor>();
 		DeploymentEngine engine(installer, supervisor, service, Health::HealthCheckSpec{});
 		struct StopGuard
 		{
@@ -550,7 +545,7 @@ TEST(DeploymentEngineTest, StartActiveRelaunchesFromRecordedState)
 
 	ASSERT_TRUE(resumed.has_value()) << (resumed.has_value() ? "" : resumed.error());
 	ASSERT_EQ(restarted.supervisor->started().size(), 1u);
-	EXPECT_NE(restarted.supervisor->started().at(0).find("releases/rel_1/app.exe"), std::string::npos);
+	EXPECT_NE(std::filesystem::path(restarted.supervisor->started().at(0)).generic_string().find("releases/rel_1/app.exe"), std::string::npos);
 }
 
 TEST(DeploymentEngineTest, StartActiveFailsWhenNothingIsActive)
@@ -689,7 +684,7 @@ TEST(DeploymentEngineTest, StartActiveRefusesToAdoptWhenTheStartTokenDoesNotMatc
 	EXPECT_EQ(recorded.at("process_id").as_int64(), 2);
 }
 
-TEST(DeploymentEngineTest, StartActiveRefusesToAdoptARecordFromAnEarlierBoot)
+TEST(DeploymentEngineTest, StartActiveUsesPlatformProcessIdentityWhenBootMarkerChanges)
 {
 	TemporaryTree tree;
 	auto fixture = make_fixture(tree);
@@ -706,9 +701,14 @@ TEST(DeploymentEngineTest, StartActiveRefusesToAdoptARecordFromAnEarlierBoot)
 	const auto resumed = restarted.engine->start_active();
 
 	ASSERT_TRUE(resumed.has_value()) << (resumed.has_value() ? "" : resumed.error());
+#ifdef _WIN32
+	EXPECT_EQ(restarted.supervisor->adopted(), std::vector<int64_t>{ 1 });
+	EXPECT_TRUE(restarted.supervisor->started().empty());
+#else
 	EXPECT_TRUE(restarted.supervisor->adopted().empty());
-	EXPECT_TRUE(restarted.supervisor->stopped().empty());
 	EXPECT_EQ(restarted.supervisor->started().size(), 1u);
+#endif
+	EXPECT_TRUE(restarted.supervisor->stopped().empty());
 }
 
 TEST(DeploymentEngineTest, StartActiveStopsAnAdoptedInstanceOfAnotherRelease)
@@ -729,7 +729,7 @@ TEST(DeploymentEngineTest, StartActiveStopsAnAdoptedInstanceOfAnotherRelease)
 	EXPECT_EQ(restarted.supervisor->adopted(), std::vector<int64_t>{ 1 });
 	EXPECT_EQ(restarted.supervisor->stopped(), std::vector<int64_t>{ 1 });
 	ASSERT_EQ(restarted.supervisor->started().size(), 1u);
-	EXPECT_NE(restarted.supervisor->started().at(0).find("releases/rel_2/app.exe"), std::string::npos);
+	EXPECT_NE(std::filesystem::path(restarted.supervisor->started().at(0)).generic_string().find("releases/rel_2/app.exe"), std::string::npos);
 
 	const auto recorded = read_record(tree);
 	EXPECT_EQ(recorded.at("release_id").as_string(), "rel_2");
@@ -814,5 +814,436 @@ TEST(DeploymentEngineTest, LaunchReportsWhenTheInstanceCannotBeRecorded)
 
 	ASSERT_FALSE(resumed.has_value());
 	EXPECT_NE(resumed.error().find("cannot record"), std::string::npos) << resumed.error();
+	EXPECT_FALSE(fixture.engine->running());
 	EXPECT_EQ(fixture.supervisor->started().size(), 1u);
+}
+
+TEST(DeploymentEngineTest, ManualRollbackRestoresReadyServiceOnStartOrReadinessFailure)
+{
+	for (const auto start_fails : { true, false })
+	{
+		TemporaryTree tree;
+		auto fixture = make_fixture(tree);
+		ASSERT_TRUE(fixture.engine->apply("rel_1", tree.stage("rel_1")).has_value());
+		ASSERT_TRUE(fixture.engine->apply("rel_2", tree.stage("rel_2")).has_value());
+		if (start_fails)
+		{
+			fixture.supervisor->fail_next_start();
+		}
+		else
+		{
+			fixture.supervisor->exit_on_next_start();
+		}
+
+		const auto result = fixture.engine->rollback_to("rel_1");
+		ASSERT_FALSE(result.has_value());
+		EXPECT_NE(result.error().find(start_fails ? "cannot start" : "did not become ready"), std::string::npos);
+		EXPECT_NE(result.error().find("rolled back to 'rel_2' and confirmed readiness"), std::string::npos);
+		EXPECT_EQ(fixture.supervisor->started().size(), 4u);
+		EXPECT_TRUE(fixture.engine->running());
+		const auto state = fixture.installer->state();
+		ASSERT_TRUE(state.has_value());
+		EXPECT_EQ(state->active, "rel_2");
+		EXPECT_EQ(read_record(tree).at("release_id").as_string(), "rel_2");
+		EXPECT_GT(read_record(tree).at("process_id").as_int64(), 2);
+		EXPECT_TRUE(state->recovery.empty());
+		const auto now = std::chrono::steady_clock::now();
+		for (int i = 0; i < 4; ++i)
+		{
+			fixture.supervisor->terminate_current();
+			EXPECT_EQ(fixture.engine->watchdog(now + std::chrono::seconds(i)).has_value(), i < 3);
+		}
+		EXPECT_EQ(fixture.installer->state()->active, "rel_2");
+	}
+}
+
+TEST(DeploymentEngineTest, FailedRecoveryDoesNotRecurseOrLeaveAStaleRuntimeRecord)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	ASSERT_TRUE(fixture.engine->apply("rel_1", tree.stage("rel_1")).has_value());
+	ASSERT_TRUE(fixture.engine->apply("rel_2", tree.stage("rel_2")).has_value());
+	fixture.supervisor->exit_immediately();
+
+	const auto result = fixture.engine->rollback_to("rel_1");
+	ASSERT_FALSE(result.has_value());
+	EXPECT_NE(result.error().find("recovery did not become ready"), std::string::npos);
+	EXPECT_FALSE(fixture.engine->running());
+	EXPECT_FALSE(std::filesystem::exists(record_path(tree)));
+	EXPECT_EQ(fixture.supervisor->started().size(), 4u);
+}
+
+TEST(DeploymentEngineTest, ApplyingOrRollingBackToTheLiveVersionDoesNotRestartItEvenAfterAdoption)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	ASSERT_TRUE(fixture.engine->apply("rel_1", tree.stage("rel_1")).has_value());
+	ASSERT_TRUE(fixture.engine->apply("rel_1", tree.stage("rel_1")).has_value());
+	ASSERT_TRUE(fixture.engine->rollback_to("rel_1").has_value());
+	auto resumed = make_fixture(tree);
+	resumed.supervisor->already_running(1, 1001);
+	ASSERT_TRUE(resumed.engine->start_active().has_value());
+	ASSERT_TRUE(resumed.engine->apply("rel_1", "cache-removed").has_value());
+	EXPECT_EQ(fixture.supervisor->started().size(), 1u);
+	EXPECT_TRUE(fixture.supervisor->stopped().empty());
+	EXPECT_TRUE(resumed.supervisor->started().empty());
+	EXPECT_TRUE(resumed.supervisor->stopped().empty());
+	EXPECT_EQ(read_record(tree).at("process_id").as_int64(), 1);
+}
+
+TEST(DeploymentEngineTest, BlocksLaunchIfTheRecordCannotBeReadOrWritten)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	ASSERT_TRUE(fixture.installer->install("v1", tree.stage("v1")).has_value());
+	ASSERT_TRUE(fixture.installer->activate("v1").has_value());
+	std::filesystem::create_directory(record_path(tree));
+	EXPECT_FALSE(fixture.engine->start_active().has_value());
+	EXPECT_TRUE(fixture.supervisor->started().empty());
+	std::filesystem::remove(record_path(tree));
+	std::filesystem::create_directory(tree.path("service/runtime.json.tmp"));
+	auto result = fixture.engine->start_active();
+	ASSERT_FALSE(result.has_value());
+	EXPECT_TRUE(result.error().contains("cannot record"));
+	EXPECT_FALSE(fixture.engine->running());
+	EXPECT_TRUE(fixture.supervisor->stopped().empty());
+}
+
+TEST(DeploymentEngineTest, WatchdogRestartsAndRevertsRepeatedCrashesOnlyOnce)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	auto now = std::chrono::steady_clock::now();
+	ASSERT_TRUE(fixture.engine->watchdog(now)->empty());
+	ASSERT_TRUE(fixture.engine->apply("v1", tree.stage("v1")).has_value());
+	ASSERT_TRUE(fixture.engine->apply("v2", tree.stage("v2")).has_value());
+	EXPECT_TRUE(fixture.engine->watchdog(now)->empty());
+	for (int failure = 1; failure <= 4; ++failure)
+	{
+		now += std::chrono::seconds(1);
+		fixture.supervisor->terminate_current();
+		const auto action = fixture.engine->watchdog(now);
+		ASSERT_TRUE(action.has_value()) << action.error();
+		EXPECT_FALSE(action->empty());
+		EXPECT_TRUE(fixture.engine->running());
+		EXPECT_EQ(fixture.installer->state()->active, failure == 4 ? "v1" : "v2");
+	}
+	for (int failure = 1; failure <= 3; ++failure)
+	{
+		now += std::chrono::seconds(1);
+		fixture.supervisor->terminate_current();
+		const auto action = fixture.engine->watchdog(now);
+		EXPECT_EQ(action.has_value(), failure < 3);
+	}
+	EXPECT_FALSE(fixture.engine->running());
+	EXPECT_TRUE(fixture.engine->watchdog(now)->empty());
+	EXPECT_EQ(fixture.installer->state()->active, "v1");
+}
+
+TEST(DeploymentEngineTest, WatchdogDoesNotTreatUnknownStatusOrIntentionalStopAsACrash)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	auto now = std::chrono::steady_clock::now();
+	ASSERT_TRUE(fixture.engine->apply("v1", tree.stage("v1")).has_value());
+	fixture.supervisor->uncertain();
+	EXPECT_FALSE(fixture.engine->watchdog(now).has_value());
+	EXPECT_TRUE(fixture.supervisor->stopped().empty());
+	ASSERT_TRUE(fixture.engine->stop().has_value());
+	EXPECT_TRUE(fixture.engine->watchdog(now)->empty());
+	EXPECT_EQ(fixture.supervisor->started().size(), 1u);
+}
+
+TEST(DeploymentEngineTest, WatchdogRetriesFailedLaunchAndExpiresOldCrashes)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	auto now = std::chrono::steady_clock::now();
+	ASSERT_TRUE(fixture.engine->apply("v1", tree.stage("v1")).has_value());
+	fixture.supervisor->terminate_current();
+	fixture.supervisor->fail_next_start();
+	EXPECT_FALSE(fixture.engine->watchdog(now).has_value());
+	EXPECT_FALSE(fixture.engine->running());
+	ASSERT_TRUE(fixture.engine->watchdog(now + std::chrono::seconds(1)).has_value());
+	for (int attempt = 1; attempt <= 4; ++attempt)
+	{
+		fixture.supervisor->terminate_current();
+		ASSERT_TRUE(fixture.engine->watchdog(now + std::chrono::seconds(61 * attempt)).has_value());
+		EXPECT_TRUE(fixture.engine->running());
+	}
+}
+
+TEST(DeploymentEngineTest, RestartFinishesInterruptedActivationWithoutDuplicateProcess)
+{
+	TemporaryTree tree;
+	auto first = make_fixture(tree);
+	ASSERT_TRUE(first.engine->apply("v1", tree.stage("v1")).has_value());
+	ASSERT_TRUE(first.installer->activate("v1", true).has_value());
+	ASSERT_TRUE(first.installer->state()->pending_readiness);
+
+	auto resumed = make_fixture(tree);
+	resumed.supervisor->already_running(1, 1001);
+	ASSERT_TRUE(resumed.engine->start_active().has_value());
+	EXPECT_TRUE(resumed.supervisor->started().empty());
+	EXPECT_FALSE(resumed.installer->state()->pending_readiness);
+	EXPECT_TRUE(resumed.engine->running());
+}
+
+TEST(DeploymentEngineTest, RestartRollsBackWhenInterruptedActivationFailsReadiness)
+{
+	TemporaryTree tree;
+	auto original = make_fixture(tree);
+	ASSERT_TRUE(original.engine->apply("v1", tree.stage("v1")).has_value());
+	ASSERT_TRUE(original.engine->stop().has_value());
+	ASSERT_TRUE(original.installer->install("v2", tree.stage("v2")).has_value());
+	ASSERT_TRUE(original.installer->activate("v2", true).has_value());
+
+	auto resumed = make_fixture(tree);
+	resumed.supervisor->exit_on_next_start();
+	auto result = resumed.engine->start_active();
+	ASSERT_FALSE(result.has_value());
+	EXPECT_TRUE(result.error().contains("confirmed readiness"));
+	EXPECT_EQ(resumed.installer->state()->active, "v1");
+	EXPECT_FALSE(resumed.installer->state()->pending_readiness);
+	EXPECT_TRUE(resumed.engine->running());
+}
+
+TEST(DeploymentEngineTest, UncertainAdoptionPreservesTheRecordAndBlocksNewProcesses)
+{
+	TemporaryTree tree;
+	auto first = make_fixture(tree);
+	ASSERT_TRUE(first.engine->apply("v1", tree.stage("v1")).has_value());
+	auto resumed = make_fixture(tree);
+	resumed.supervisor->fail_adopt();
+	EXPECT_FALSE(resumed.engine->start_active().has_value());
+	EXPECT_FALSE(resumed.engine->restart().has_value());
+	EXPECT_FALSE(resumed.engine->apply("v2", tree.stage("v2")).has_value());
+	EXPECT_FALSE(resumed.engine->rollback_to("v1").has_value());
+	EXPECT_TRUE(resumed.supervisor->stopped().empty());
+	EXPECT_TRUE(resumed.supervisor->started().empty());
+	EXPECT_EQ(read_record(tree).at("release_id").as_string(), "v1");
+	EXPECT_EQ(resumed.installer->state()->active, "v1");
+}
+
+TEST(DeploymentEngineTest, WatchdogDoesNotReapplyTheFailedCandidateAfterRecovery)
+{
+	TemporaryTree tree;
+	auto before = make_fixture(tree);
+	ASSERT_TRUE(before.engine->apply("v1", tree.stage("v1")).has_value());
+	ASSERT_TRUE(before.engine->apply("v2", tree.stage("v2")).has_value());
+	before.supervisor->exit_on_next_start();
+	ASSERT_FALSE(before.engine->apply("v3", tree.stage("v3")).has_value());
+	ASSERT_EQ(before.installer->state()->active, "v2");
+	EXPECT_EQ(before.installer->state()->previous, "v3");
+	EXPECT_EQ(before.installer->state()->recovery, "v1");
+	ASSERT_TRUE(before.engine->stop().has_value());
+
+	const auto v1 = std::filesystem::path(before.installer->release_directory("v1"));
+	std::filesystem::rename(v1, v1.parent_path() / ".retired-v1");
+	auto after = make_fixture(tree);
+	ASSERT_TRUE(after.engine->start_active().has_value());
+	ASSERT_TRUE(std::filesystem::is_directory(v1));
+	auto now = std::chrono::steady_clock::now();
+	for (int failure = 1; failure <= 4; ++failure)
+	{
+		after.supervisor->terminate_current();
+		now += std::chrono::seconds(1);
+		ASSERT_TRUE(after.engine->watchdog(now).has_value());
+	}
+	EXPECT_EQ(after.installer->state()->active, "v1");
+	EXPECT_TRUE(after.engine->running());
+}
+
+TEST(DeploymentEngineTest, SameVersionRetriesTheReadinessCommitBeforeSuccess)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	auto source = tree.stage("v1");
+	ASSERT_TRUE(fixture.engine->apply("v1", source).has_value());
+	ASSERT_TRUE(fixture.engine->restart().has_value());
+	ASSERT_TRUE(fixture.installer->activate("v1", true).has_value());
+	std::filesystem::create_directory(tree.path("service/state.json.tmp"));
+	ASSERT_FALSE(fixture.engine->apply("v1", source).has_value());
+	ASSERT_TRUE(fixture.installer->state()->pending_readiness);
+	ASSERT_TRUE(std::filesystem::remove(tree.path("service/state.json.tmp")));
+	ASSERT_TRUE(fixture.engine->apply("v1", source).has_value());
+	EXPECT_FALSE(fixture.installer->state()->pending_readiness);
+	EXPECT_EQ(fixture.supervisor->started().size(), 2u);
+	EXPECT_NE(fixture.engine->last_detail().find("ready"), std::string::npos);
+	EXPECT_NE(fixture.engine->last_detail().find("v1"), std::string::npos);
+}
+
+TEST(DeploymentEngineTest, SameReleaseReplacementKeepsLastWorkingFilesUntilReady)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree, "app.exe", true);
+	const auto source = tree.stage("v1");
+	const auto hash = Release::ReleaseManifest::file_sha256(tree.path("cache/v1/app.exe"));
+	ASSERT_TRUE(hash.has_value());
+	tree.write("cache/v1/.yirang-checksums.json", boost::json::serialize(boost::json::object{ { "app.exe", *hash } }));
+	ASSERT_TRUE(fixture.engine->apply("v1", source, "initial").has_value());
+	tree.write("service/releases/v1/app.exe", "custom");
+	ASSERT_TRUE(fixture.engine->confirm_redelivery("v1", "initial").has_value());
+	EXPECT_FALSE(fixture.engine->confirm_redelivery("v1", "other").has_value());
+	EXPECT_EQ(fixture.supervisor->started().size(), 1u);
+	fixture.supervisor->exit_on_next_start();
+	const auto failed = fixture.engine->apply("v1", source, "replace");
+	ASSERT_FALSE(failed.has_value());
+	EXPECT_NE(failed.error().find("rolled back"), std::string::npos) << failed.error();
+	EXPECT_TRUE(fixture.engine->running());
+	EXPECT_EQ(tree.read("service/releases/v1/app.exe"), "custom");
+	EXPECT_FALSE(fixture.engine->confirm_redelivery("v1", "replace").has_value());
+	ASSERT_TRUE(fixture.engine->apply("v1", source, "retry").has_value());
+	EXPECT_EQ(tree.read("service/releases/v1/app.exe"), "binary v1");
+	EXPECT_FALSE(std::filesystem::exists(tree.path("service/releases/.retired-v1")));
+	std::filesystem::remove_all(source);
+	const auto stopped = fixture.supervisor->stopped();
+	EXPECT_FALSE(fixture.engine->apply("v1", source, "missing-cache").has_value());
+	EXPECT_EQ(fixture.supervisor->stopped(), stopped);
+	EXPECT_TRUE(fixture.engine->confirm_redelivery("v1", "retry").has_value());
+}
+
+TEST(DeploymentEngineTest, InterruptedReplacementCanStillRestoreOriginalInstallation)
+{
+	for (const auto incomplete : { false, true })
+	{
+		TemporaryTree tree;
+		auto first = make_fixture(tree);
+		const auto source = tree.stage("v1");
+		ASSERT_TRUE(first.engine->apply("v1", source).has_value());
+		ASSERT_TRUE(first.engine->stop().has_value());
+		tree.write("service/releases/v1/app.exe", "custom");
+		ASSERT_TRUE(first.installer->stage("v1", source).has_value());
+		ASSERT_TRUE(first.installer->replace_active("v1", "replace").has_value());
+		ASSERT_EQ(tree.read("service/releases/.retired-v1/app.exe"), "custom");
+		if (incomplete)
+		{
+			std::filesystem::rename(tree.path("service/releases/v1"), tree.path("service/releases/.staging-v1"));
+		}
+		auto second = make_fixture(tree);
+		if (!incomplete)
+		{
+			second.supervisor->fail_next_start();
+		}
+		EXPECT_EQ(second.engine->start_active().has_value(), incomplete);
+		EXPECT_TRUE(second.engine->running());
+		EXPECT_EQ(tree.read("service/releases/v1/app.exe"), "custom");
+		EXPECT_FALSE(second.installer->state()->pending_readiness);
+		EXPECT_FALSE(second.engine->confirm_redelivery("v1", "replace").has_value());
+	}
+}
+
+TEST(DeploymentEngineTest, DirectoryAliasesCannotReplaceAnActiveRelease)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	ASSERT_TRUE(fixture.engine->apply("v1", tree.stage("v1")).has_value());
+	const auto other = tree.path("service/releases/V1");
+	std::error_code error;
+	if (!std::filesystem::exists(other))
+	{
+		std::filesystem::create_directory_symlink("v1", other, error);
+		ASSERT_FALSE(error) << error.message();
+	}
+	EXPECT_FALSE(fixture.engine->apply("V1", tree.stage("other")).has_value());
+	EXPECT_FALSE(fixture.engine->rollback_to("V1").has_value());
+	EXPECT_TRUE(fixture.supervisor->stopped().empty());
+	EXPECT_EQ(tree.read("service/releases/v1/app.exe"), "binary v1");
+}
+
+TEST(DeploymentEngineTest, FailedFirstInstallationCanBeAppliedAgainWithCorrectedBytes)
+{
+	for (const auto retry_restart : { false, true })
+	{
+		TemporaryTree tree;
+		bool correcting = false;
+		ServiceSpec service;
+		service.on_stage = [&](std::string_view stage, const std::string&)
+		{
+			if (correcting && stage == "activate")
+			{
+				EXPECT_EQ(tree.read("service/releases/v1/app.exe"), "binary v1");
+				EXPECT_EQ(tree.read("service/releases/.staging-v1/app.exe"), "corrected");
+			}
+		};
+		auto fixture = make_fixture(tree, "app.exe", false, service);
+		auto source = tree.stage("v1");
+		fixture.supervisor->fail_next_start();
+		ASSERT_FALSE(fixture.engine->apply("v1", source, "initial").has_value());
+		ASSERT_TRUE(fixture.installer->state()->pending_readiness);
+		if (retry_restart)
+		{
+			fixture.supervisor->exit_on_next_start();
+			ASSERT_FALSE(fixture.engine->restart().has_value());
+		}
+		tree.write("cache/v1/app.exe", "corrected");
+		correcting = true;
+		auto result = fixture.engine->apply("v1", source, "corrected");
+		ASSERT_TRUE(result.has_value()) << result.error();
+		EXPECT_EQ(tree.read("service/releases/v1/app.exe"), "corrected");
+		EXPECT_FALSE(fixture.installer->state()->pending_readiness);
+		EXPECT_TRUE(fixture.engine->confirm_redelivery("v1", "corrected").has_value());
+		EXPECT_FALSE(fixture.engine->confirm_redelivery("v1", "initial").has_value());
+	}
+}
+
+TEST(DeploymentEngineTest, InterruptedRecoveryChecksReadinessAndNeverRestartsFailedCandidate)
+{
+	TemporaryTree tree;
+	auto first = make_fixture(tree);
+	ASSERT_TRUE(first.engine->apply("v1", tree.stage("v1")).has_value());
+	ASSERT_TRUE(first.engine->stop().has_value());
+	ASSERT_TRUE(first.installer->install("v2", tree.stage("v2")).has_value());
+	ASSERT_TRUE(first.installer->activate("v2", true, "candidate").has_value());
+	ASSERT_TRUE(first.installer->rollback(true).has_value());
+	ASSERT_TRUE(first.installer->state()->restoring);
+
+	auto second = make_fixture(tree);
+	second.supervisor->exit_on_next_start();
+	auto started = second.engine->start_active();
+	ASSERT_FALSE(started.has_value());
+	EXPECT_NE(started.error().find("recovery did not become ready"), std::string::npos);
+	EXPECT_EQ(second.supervisor->started().size(), 1u);
+	EXPECT_TRUE(second.installer->state()->pending_readiness);
+	EXPECT_EQ(second.installer->state()->active, "v1");
+	EXPECT_FALSE(second.installer->rollback(true).has_value());
+
+	auto third = make_fixture(tree);
+	ASSERT_TRUE(third.engine->start_active().has_value());
+	auto active = third.installer->state();
+	ASSERT_TRUE(active.has_value());
+	EXPECT_EQ(active->active, "v1");
+	EXPECT_TRUE(active->recovery.empty());
+	EXPECT_FALSE(active->restoring);
+	EXPECT_FALSE(active->pending_readiness);
+}
+
+TEST(DeploymentEngineTest, SameReleaseDetectsRemovedFilesButIgnoresRuntimeOutput)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree, "app.exe", true);
+	auto source = tree.stage("v1");
+	auto digest = Release::ReleaseManifest::file_sha256(tree.path("cache/v1/app.exe"));
+	ASSERT_TRUE(digest.has_value());
+	tree.write("cache/v1/app.json", "binary v1");
+	boost::json::object entries{ { "app.exe", *digest }, { "app.json", *digest } };
+	tree.write("cache/v1/.yirang-checksums.json", boost::json::serialize(entries));
+	ASSERT_TRUE(fixture.engine->apply("v1", source, "initial").has_value());
+	tree.write("service/releases/v1/runtime.log", "running");
+	ASSERT_TRUE(fixture.engine->apply("v1", source, "same").has_value());
+	EXPECT_EQ(fixture.supervisor->started().size(), 1u);
+	ASSERT_TRUE(std::filesystem::remove(tree.path("cache/v1/app.exe")));
+	entries.erase("app.exe");
+	tree.write("cache/v1/.yirang-checksums.json", boost::json::serialize(entries));
+	EXPECT_FALSE(fixture.engine->apply("v1", source, "incomplete").has_value());
+	EXPECT_TRUE(fixture.supervisor->stopped().empty());
+	tree.stage("v1");
+	entries["app.exe"] = *digest;
+	entries.erase("app.json");
+	ASSERT_TRUE(std::filesystem::remove(tree.path("cache/v1/app.json")));
+	tree.write("cache/v1/.yirang-checksums.json", boost::json::serialize(entries));
+	const auto replaced = fixture.engine->apply("v1", source, "replace");
+	ASSERT_TRUE(replaced.has_value()) << replaced.error();
+	EXPECT_EQ(fixture.supervisor->started().size(), 2u);
+	EXPECT_FALSE(std::filesystem::exists(tree.path("service/releases/v1/app.json")));
 }

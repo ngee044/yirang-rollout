@@ -1,0 +1,162 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    env:
+      COMPOSE_PROJECT_NAME: yirang-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: RestAPI/go.mod
+          cache-dependency-path: RestAPI/go.sum
+      - name: Verify Go
+        working-directory: RestAPI
+        shell: bash
+        run: |
+          gofmt -l . > ../unformatted.txt
+          cat ../unformatted.txt
+          test ! -s ../unformatted.txt
+          go vet ./...
+          go build ./...
+          go test -race -count=1 ./...
+      - name: Configure vcpkg
+        shell: pwsh
+        run: |
+          $root = Split-Path (Get-Command vcpkg -CommandType Application).Source
+          if (!(Test-Path "$root/scripts/buildsystems/vcpkg.cmake")) { $root = $env:VCPKG_INSTALLATION_ROOT }
+          if (!(Test-Path "$root/scripts/buildsystems/vcpkg.cmake")) { throw 'Missing vcpkg toolchain' }
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/vcpkg-cache"
+          "VCPKG_DEFAULT_BINARY_CACHE=$env:RUNNER_TEMP/vcpkg-cache" >> $env:GITHUB_ENV
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-${{ matrix.os }}-${{ hashFiles('vcpkg.json', 'scripts/build.bat', 'build.sh') }}
+      - name: Build and check Windows
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call scripts\build.bat Release
+          if errorlevel 1 exit /b 1
+          ctest --test-dir build -C Release --no-tests=error --output-on-failure
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: runner.os == 'Windows'
+        with:
+          name: windows-binaries
+          if-no-files-found: error
+          path: |
+            build/out/Release/yirang.exe
+            build/out/Release/yirang-agent.exe
+            build/packaging/agent.json
+            build/packaging/*.txt
+      - name: Install Linux tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang-tidy-20 jq lsof rpm fakeroot dpkg-dev shellcheck
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install clang-format==23.1.8 ruff==0.17.8 cfn-lint==1.64.0
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+      - name: Build and check Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          ./build.sh -j3
+          find DeployCLI RolloutKit YirangAgent tests -type f \( -name '*.cpp' -o -name '*.h' \) -print0 | xargs -0 clang-format --dry-run --Werror
+          shellcheck -S warning build.sh tests/e2e/*.sh tests/e2e/releases/*/*.sh packaging/linux/{postinst,prerm,postrm,verify.sh} packaging/windows/build.sh
+          cfn-lint packaging/aws/queues.yml
+          ruff check tests/e2e
+          ruff format --check tests/e2e
+          jq -r '.[].file | select(test("/(DeployCLI|RolloutKit|YirangAgent|tests)/") and (contains("/.cpptoolkit/")|not) and (contains("/build/")|not))' build/compile_commands.json > build/analysis-sources.txt
+          test -s build/analysis-sources.txt
+          xargs -d '\n' -n1 -P3 clang-tidy-20 -p build --quiet --checks='-*,bugprone-use-after-move,bugprone-dangling-handle,bugprone-infinite-loop,performance-move-const-arg' --warnings-as-errors='*' --header-filter='/(DeployCLI|RolloutKit|YirangAgent|tests)/' < build/analysis-sources.txt
+          ctest --test-dir build --no-tests=error --output-on-failure
+      - name: Run S3 and SQS integration and rollout scenarios
+        if: runner.os == 'Linux'
+        run: |
+          (cd RestAPI && go build -o ../build/out/yirang-api ./cmd/api)
+          python3 tests/e2e/transport.py build/out/yirang-api build/out/yirang-agent
+          ./tests/e2e/run_integration.sh
+          ./tests/e2e/run_scenarios.sh
+      - name: Verify Linux packages
+        if: runner.os == 'Linux'
+        working-directory: build
+        run: |
+          cpack -G DEB
+          cpack -G RPM
+          sudo dpkg -i packages/*.deb
+          sudo ../packaging/linux/verify.sh
+          sudo python3 ../tests/e2e/installed_agent.py --prepare /etc/yirang-agent/agent.json
+          printf '%s\n' AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_EC2_METADATA_DISABLED=true | sudo install -m 600 /dev/stdin /etc/yirang-agent/environment
+          trap 'sudo systemctl stop yirang-agent' EXIT
+          sudo systemctl start yirang-agent
+          python3 ../tests/e2e/installed_agent.py
+          sudo systemctl restart yirang-agent
+          python3 ../tests/e2e/installed_agent.py
+          sudo systemctl is-active yirang-agent
+          rpm -qpl packages/*.rpm | grep -Fx /usr/bin/yirang-agent
+      - if: always() && runner.os == 'Linux'
+        run: ./tests/e2e/stack.sh down
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: runner.os == 'Linux'
+        with:
+          name: linux-packages
+          path: |
+            build/packages/*.deb
+            build/packages/*.rpm
+          if-no-files-found: error
+
+  package-msi:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: windows-binaries
+          path: build
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y wixl msitools
+          ./packaging/windows/build.sh build build/out/Release/yirang-agent.exe
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: windows-msi
+          path: build/packages/*.msi
+          if-no-files-found: error
+
+  test-msi:
+    needs: package-msi
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: windows-msi
+          path: build/packages
+      - shell: pwsh
+        run: ./packaging/windows/test-install.ps1 -Package (Get-Item build/packages/*.msi).FullName

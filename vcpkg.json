@@ -14,6 +14,7 @@
         "boost-process",
         "curl",
         "openssl",
+        "utf8proc",
         {
             "name": "aws-sdk-cpp",
             "default-features": false,

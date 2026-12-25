@@ -1,4 +1,8 @@
 #!/bin/sh
+if [ -n "${AWS_ACCESS_KEY_ID:-}${AWS_SECRET_ACCESS_KEY:-}${AWS_SESSION_TOKEN:-}" ]; then
+    exit 42
+fi
+
 marker="$1"
 here="$(dirname "$0")"
 

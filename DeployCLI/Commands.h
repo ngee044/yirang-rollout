@@ -27,8 +27,6 @@ namespace DeployCli
 
 		auto names(void) const -> std::vector<std::string>;
 
-		auto last_output(void) const -> std::string;
-
 	private:
 		auto deploy(const std::vector<std::string>& arguments) -> std::expected<void, std::string>;
 		auto command(const std::vector<std::string>& arguments) -> std::expected<void, std::string>;
@@ -47,7 +45,5 @@ namespace DeployCli
 		std::shared_ptr<Confirmation> confirmation_;
 
 		std::map<std::string, std::function<std::expected<void, std::string>(const std::vector<std::string>&)>> handlers_;
-
-		std::string last_output_;
 	};
 }

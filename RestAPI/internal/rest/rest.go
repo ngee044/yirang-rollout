@@ -13,6 +13,7 @@ import (
 type deployer interface {
 	Deploy(ctx context.Context, request service.DeployRequest) (*service.PublishResult, error)
 	Command(ctx context.Context, request service.CommandRequest) (*service.PublishResult, error)
+	StoredResults(ctx context.Context, query service.ResultQuery) (*service.ResultBatch, error)
 	Results(ctx context.Context) (*service.ResultBatch, error)
 }
 

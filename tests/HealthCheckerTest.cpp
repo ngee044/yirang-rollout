@@ -2,7 +2,10 @@
 
 #include "HealthChecker.h"
 #include "NetworkProbe.h"
-#include "PosixProcessSupervisor.h"
+#include "NativeProcess.h"
+#ifdef _WIN32
+#include "WindowsFixture.h"
+#endif
 #include "ProcessProbe.h"
 
 #include <atomic>
@@ -13,10 +16,7 @@
 #include <thread>
 #include <vector>
 
-#include <netinet/in.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include "LoopbackListener.h"
 
 using namespace Health;
 using namespace Process;
@@ -50,24 +50,6 @@ namespace
 	public:
 		explicit LocalServer(std::optional<std::string> http_response = std::nullopt)
 		{
-			listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-
-			int reuse = 1;
-			::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-
-			sockaddr_in address{};
-			address.sin_family = AF_INET;
-			address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-			address.sin_port = 0;
-
-			::bind(listen_fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address));
-			::listen(listen_fd_, 8);
-
-			sockaddr_in bound{};
-			socklen_t length = sizeof(bound);
-			::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&bound), &length);
-			port_ = ntohs(bound.sin_port);
-
 			if (http_response != std::nullopt)
 			{
 				worker_ = std::thread(&LocalServer::serve, this, http_response.value());
@@ -76,24 +58,16 @@ namespace
 
 		~LocalServer(void) { close(); }
 
-		auto port(void) const -> uint16_t { return port_; }
+		auto port(void) const -> uint16_t { return listener_.port(); }
 
 		auto close(void) -> void
 		{
-			if (listen_fd_ < 0)
-			{
-				return;
-			}
-
 			running_ = false;
-			::shutdown(listen_fd_, SHUT_RDWR);
-			::close(listen_fd_);
-			listen_fd_ = -1;
-
 			if (worker_.joinable())
 			{
 				worker_.join();
 			}
+			listener_.close();
 		}
 
 	private:
@@ -101,28 +75,20 @@ namespace
 		{
 			while (running_)
 			{
-				pollfd descriptor{ listen_fd_, POLLIN, 0 };
-				if (::poll(&descriptor, 1, 50) <= 0)
+				const auto client = listener_.next();
+				if (client == TestSupport::kInvalidSocket)
 				{
 					continue;
 				}
-
-				const int client = ::accept(listen_fd_, nullptr, nullptr);
-				if (client < 0)
-				{
-					continue;
-				}
-
 				char discard[1024] = {};
 				(void)::recv(client, discard, sizeof(discard), 0);
 				(void)::send(client, response.data(), response.size(), 0);
 
-				::close(client);
+				TestSupport::close_socket(client);
 			}
 		}
 
-		int listen_fd_{ -1 };
-		uint16_t port_{ 0 };
+		TestSupport::LoopbackListener listener_;
 		std::atomic<bool> running_{ true };
 		std::thread worker_;
 	};
@@ -215,9 +181,13 @@ TEST(HealthCheckerTest, ResetClearsAccumulatedState)
 
 TEST(HealthCheckerTest, ProcessProbeFollowsProcessLifetime)
 {
-	auto supervisor = std::make_shared<PosixProcessSupervisor>();
+	auto supervisor = std::make_shared<NativeProcessSupervisor>();
 
+#ifdef _WIN32
+	const auto handle = supervisor->start({ TestSupport::fixture_path(), { "wait" }, "", {} });
+#else
 	const auto handle = supervisor->start({ "/bin/sh", { "-c", "sleep 30" }, "", {} });
+#endif
 	ASSERT_TRUE(handle.has_value()) << (handle.has_value() ? "" : handle.error());
 
 	ProcessProbe probe(supervisor, handle.value());

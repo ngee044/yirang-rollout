@@ -1,6 +1,6 @@
 set(EXECUTABLE_NAME DeployCLI)
 
-project(${EXECUTABLE_NAME} VERSION 0.1.0 LANGUAGES CXX)
+project(${EXECUTABLE_NAME} VERSION ${YIRANG_VERSION} LANGUAGES CXX)
 
 set(CORE_LIBRARY_NAME DeployCLICore)
 
@@ -26,7 +26,7 @@ find_package(Boost REQUIRED COMPONENTS json)
 
 find_package(CURL REQUIRED)
 
-target_link_libraries(${CORE_LIBRARY_NAME} PUBLIC Utilities Boost::json Artifact Release CURL::libcurl)
+target_link_libraries(${CORE_LIBRARY_NAME} PUBLIC Contract Storage Utilities Boost::json Artifact Release CURL::libcurl)
 
 set(SOURCE_FILES
     main.cpp

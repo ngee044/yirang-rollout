@@ -45,6 +45,10 @@ func (s *stubService) Results(context.Context) (*service.ResultBatch, error) {
 	return s.batch, s.err
 }
 
+func (s *stubService) StoredResults(context.Context, service.ResultQuery) (*service.ResultBatch, error) {
+	return s.batch, s.err
+}
+
 func newTestHandler(svc *stubService) http.Handler {
 	cfg := &config.Config{
 		DeviceQueues:   []config.DeviceQueue{{Name: "pc-001", URL: "https://sqs.test/pc-001", Group: "kiosk"}},
@@ -372,5 +376,88 @@ func TestPathNormalizationRedirectKeepsItsLocation(t *testing.T) {
 	}
 	if recorder.Header().Get("Location") == "" {
 		t.Fatalf("리다이렉트에 Location 이 없다: %d %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+type countingPublisher struct {
+	calls int
+}
+
+func (p *countingPublisher) Send(context.Context, string, string) (string, error) {
+	p.calls++
+	return "sent", nil
+}
+
+func TestUpdateConfigurationPublishesOnlyObjects(t *testing.T) {
+	cfg := &config.Config{
+		DeviceQueues:   []config.DeviceQueue{{Name: "pc-001", URL: "https://sqs.test/pc-001"}},
+		RequestTimeout: 5 * 1e9,
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, tc := range []struct {
+		name   string
+		values string
+		status int
+		calls  int
+	}{
+		{"missing", "", http.StatusBadRequest, 0},
+		{"null", `,"values":null`, http.StatusBadRequest, 0},
+		{"array", `,"values":[]`, http.StatusBadRequest, 0},
+		{"scalar", `,"values":42`, http.StatusBadRequest, 0},
+		{"empty object", `,"values":{}`, http.StatusAccepted, 1},
+		{"nested object", `,"values":{"app":{"port":80}}`, http.StatusAccepted, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			publisher := &countingPublisher{}
+			handler := NewHandler(cfg, service.New(cfg, publisher, nil, logger), logger)
+			body := `{"command":"update_configuration","payload":{"path":"app.json"` + tc.values + `}}`
+			response := call(t, handler, http.MethodPost, "/api/v1/commands", body)
+			if response.Code != tc.status || publisher.calls != tc.calls {
+				t.Fatalf("status = %d, sends = %d, response = %s", response.Code, publisher.calls, response.Body.String())
+			}
+			if tc.status == http.StatusBadRequest && decodeEnvelope(t, response).Error.Code != apierr.CodeBadRequest {
+				t.Error("expected BAD_REQUEST")
+			}
+		})
+	}
+}
+
+func TestHistoryViewsDoNotConsumeMessages(t *testing.T) {
+	svc := &stubService{batch: &service.ResultBatch{}}
+	handler := newTestHandler(svc)
+	for _, query := range []string{"view=latest", "view=history&device_id=pc-1&limit=1&offset=2"} {
+		if r := call(t, handler, http.MethodGet, "/api/v1/results?"+query, ""); r.Code != http.StatusOK {
+			t.Errorf("%s: %s", query, r.Body.String())
+		}
+	}
+	for _, query := range []string{"view=invalid", "view=history&view=latest", "limit=1", "view=latest&bad=1", "view=history&offset=none"} {
+		if r := call(t, handler, http.MethodGet, "/api/v1/results?"+query, ""); r.Code != http.StatusBadRequest {
+			t.Errorf("%s: %s", query, r.Body.String())
+		}
+	}
+	if svc.resultCalls != 0 {
+		t.Fatalf("history triggered %d live polls", svc.resultCalls)
+	}
+}
+
+func TestInvalidGroupCannotFallBackToTheWholeFleet(t *testing.T) {
+	for _, path := range []string{"/api/v1/commands", "/api/v1/deployments"} {
+		for _, value := range []string{"null", "42", `"kiosk\u0000"`, `"kiosk","group":""`, `"kiosk","GROUP":""`, `"","g\u0072oup":"kiosk"`} {
+			stub := &stubService{}
+			response := call(t, newTestHandler(stub), http.MethodPost, path, `{"group":`+value+"}")
+			if response.Code != http.StatusBadRequest || stub.deployed != nil || stub.commandCalls != 0 {
+				t.Fatalf("group %s circulated on %s, HTTP %d", value, path, response.Code)
+			}
+		}
+	}
+}
+
+func TestDeployRejectsExplicitInvalidRequestID(t *testing.T) {
+	for _, value := range []string{"null", `""`, `"bad id"`, "42"} {
+		stub := &stubService{}
+		response := call(t, newTestHandler(stub), http.MethodPost, "/api/v1/deployments", `{"request_id":`+value+"}")
+		if response.Code != http.StatusBadRequest || stub.deployed != nil {
+			t.Fatalf("request_id %s reached deployment, HTTP %d", value, response.Code)
+		}
 	}
 }

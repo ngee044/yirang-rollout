@@ -1,4 +1,5 @@
 #include "Commands.h"
+#include "CommandNames.h"
 #include "Configurations.h"
 #include "Confirmation.h"
 #include "RestClient.h"
@@ -34,11 +35,20 @@ namespace
 					 "commands:\n"
 					 "  deploy                           upload_file_list 를 S3 에 올리고 배포를 요청한다\n"
 					 "  command <name> [release_id|path] Agent 명령을 발행한다\n"
-					 "                                   download_version | apply_version | current_status\n"
-					 "                                   clean_old_version | rollback_version\n"
-					 "                                   update_configuration | restart_service | reboot_device\n"
-					 "                                   clean_old_version·reboot_device 는 확인이 필요하다 (--confirm <name>)\n"
-					 "  results                          디바이스가 보고한 결과를 조회한다\n"
+					 "                                   ";
+		for (const auto command : Contract::Commands::kAll)
+		{
+			std::cout << command << " ";
+		}
+		std::cout << "\n                                   ";
+		for (const auto command : Contract::Commands::kDestructive)
+		{
+			std::cout << command << " ";
+		}
+		std::cout << "는 확인이 필요하다 (--confirm <name>)\n"
+					 "  results                          새 결과를 저장하고 큐에서 수신한다\n"
+					 "  results latest [offset]          저장된 기기별 최신 결과를 조회한다\n"
+					 "  results history [offset]         120일 내 저장된 결과를 최신순으로 조회한다\n"
 					 "\n"
 					 "connection:\n"
 					 "  --control_plane_url <url>        REST API 주소 (필수)\n"
@@ -115,57 +125,66 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 {
 	Configurations configurations(ArgumentParser(argc, argv));
 
+	if (configurations.show_version())
+	{
+		std::cout << std::format("yirang {}\n", YIRANG_DEPLOY_CLI_VERSION);
+		return 0;
+	}
+	if (configurations.show_help())
+	{
+		print_usage();
+		return 0;
+	}
+
+	if (auto valid = configurations.validate_required(); !valid)
+	{
+		std::cerr << valid.error() << '\n';
+		return 1;
+	}
+
+	const auto json_output = configurations.output_format() == "json";
 	Logger::handle().file_mode(configurations.write_file_log());
-	Logger::handle().console_mode(configurations.write_console_log());
+	Logger::handle().console_mode(json_output ? LogTypes::None : configurations.write_console_log());
 	Logger::handle().write_interval(configurations.write_interval());
 	Logger::handle().log_root(configurations.log_root_path());
 	Logger::handle().start(configurations.app_title());
 
-	auto exit_code = 0;
-
-	if (configurations.show_version())
+	auto diagnostic = [json_output](LogTypes level, const std::string& message)
 	{
-		std::cout << std::format("yirang {}\n", YIRANG_DEPLOY_CLI_VERSION);
-		std::cout.flush();
+		if (json_output)
+		{
+			std::cerr << message << '\n';
+		}
+		Logger::handle().write(level, message);
+	};
+	if (auto warning = configurations.load_warning())
+	{
+		diagnostic(LogTypes::Warning, *warning);
 	}
-	else if (configurations.show_help())
+
+	auto exit_code = 0;
+	const auto positional = positional_arguments(argc, argv);
+	if (positional.empty())
 	{
-		print_usage();
+		diagnostic(LogTypes::Error, "no command given");
+		if (!json_output)
+		{
+			print_usage();
+		}
+		exit_code = 1;
 	}
 	else
 	{
-		auto warning = configurations.load_warning();
-		if (warning != std::nullopt)
+		auto store = std::make_shared<Artifact::S3ArtifactStore>(make_store_options(configurations));
+		auto client = std::make_shared<RestClient>(configurations.control_plane_url(), configurations.api_token(),
+												   std::chrono::seconds(configurations.request_timeout_seconds()));
+		auto confirmation = std::make_shared<Confirmation>(configurations.confirm_token(), standard_input_is_interactive(), std::cin, std::cerr);
+		Commands commands(configurations, store, client, confirmation);
+		const std::vector<std::string> arguments(positional.begin() + 1, positional.end());
+		if (auto handled = commands.run(positional.front(), arguments); !handled)
 		{
-			Logger::handle().write(LogTypes::Warning, warning.value());
-		}
-
-		const auto positional = positional_arguments(argc, argv);
-		if (positional.empty())
-		{
-			Logger::handle().write(LogTypes::Error, "no command given");
-			print_usage();
+			diagnostic(LogTypes::Error, handled.error());
 			exit_code = 1;
-		}
-		else
-		{
-			auto store = std::make_shared<Artifact::S3ArtifactStore>(make_store_options(configurations));
-			auto client = std::make_shared<RestClient>(configurations.control_plane_url(), configurations.api_token(),
-													   std::chrono::seconds(configurations.request_timeout_seconds()));
-
-			auto confirmation = std::make_shared<Confirmation>(configurations.confirm_token(), standard_input_is_interactive(), std::cin, std::cerr);
-
-			Commands commands(configurations, store, client, confirmation);
-
-			const auto name = positional.front();
-			const std::vector<std::string> arguments(positional.begin() + 1, positional.end());
-
-			auto handled = commands.run(name, arguments);
-			if (!handled)
-			{
-				Logger::handle().write(LogTypes::Error, handled.error());
-				exit_code = 1;
-			}
 		}
 	}
 

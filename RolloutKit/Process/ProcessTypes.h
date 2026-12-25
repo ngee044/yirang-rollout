@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -8,6 +10,8 @@
 
 namespace Process
 {
+	inline constexpr auto kRecordedProcessGone = "process is gone or is not the recorded instance";
+
 	struct ProcessHandle
 	{
 		int64_t id{ 0 };
@@ -40,5 +44,7 @@ namespace Process
 		std::string working_directory;
 
 		std::vector<std::pair<std::string, std::string>> environment;
+		std::vector<std::string> unset_environment{};
+		std::function<std::expected<void, std::string>(const ProcessHandle&)> before_exec{};
 	};
 }

@@ -1,0 +1,6 @@
+MsiLockPermissionsEx	LockObject	Table	SDDLText	Condition
+s72	s72	s32	s0	S255
+MsiLockPermissionsEx	MsiLockPermissionsEx
+ConfigDirectory	AgentConfig	CreateFolder	D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;LS)	1
+ConfigFile	AgentConfiguration	File	D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;LS)	1
+DataDirectory	AgentData	CreateFolder	D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;LS)	1

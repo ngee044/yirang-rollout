@@ -12,6 +12,7 @@ import (
 )
 
 type Message struct {
+	SenderID      string
 	ID            string
 	Body          string
 	ReceiptHandle string
@@ -42,9 +43,10 @@ func (q *SQS) Send(ctx context.Context, queueURL, body string) (string, error) {
 
 func (q *SQS) Receive(ctx context.Context, queueURL string, max int32, waitSeconds int32) ([]Message, error) {
 	out, err := q.client.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
-		QueueUrl:            aws.String(queueURL),
-		MaxNumberOfMessages: max,
-		WaitTimeSeconds:     waitSeconds,
+		QueueUrl:                    aws.String(queueURL),
+		MaxNumberOfMessages:         max,
+		WaitTimeSeconds:             waitSeconds,
+		MessageSystemAttributeNames: []types.MessageSystemAttributeName{types.MessageSystemAttributeNameSenderId},
 	})
 	if err != nil {
 		return nil, err
@@ -54,6 +56,7 @@ func (q *SQS) Receive(ctx context.Context, queueURL string, max int32, waitSecon
 	for _, message := range out.Messages {
 		messages = append(messages, Message{
 			ID:            aws.ToString(message.MessageId),
+			SenderID:      message.Attributes[string(types.MessageSystemAttributeNameSenderId)],
 			Body:          aws.ToString(message.Body),
 			ReceiptHandle: aws.ToString(message.ReceiptHandle),
 		})

@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include "TemporaryDirectory.h"
+
 #include "ArgumentParser.h"
 #include "Commands.h"
 #include "Configurations.h"
@@ -18,16 +20,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include <netinet/in.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include "LoopbackListener.h"
 
 using namespace DeployCli;
 
@@ -53,7 +51,10 @@ namespace
 			return {};
 		}
 
-		auto presign(const std::string&) -> std::expected<std::string, std::string> override { return std::unexpected("not used"); }
+		auto presign(const std::string& key) -> std::expected<std::string, std::string> override
+		{
+			return std::format("https://s3.example/{}?X-Amz-Signature={}", key, ++signatures_);
+		}
 
 		auto download(const std::string& object_key, const std::string& local_path) -> std::expected<void, std::string> override
 		{
@@ -84,6 +85,7 @@ namespace
 		std::map<std::string, std::string> contents_;
 		std::vector<std::string> order_;
 		std::string downloaded_path_;
+		int signatures_{ 0 };
 		bool fail_uploads_{ false };
 		bool fail_manifest_{ false };
 	};
@@ -91,21 +93,7 @@ namespace
 	class PublicationServer
 	{
 	public:
-		explicit PublicationServer(const std::string& body)
-		{
-			listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-			sockaddr_in address{};
-			address.sin_family = AF_INET;
-			address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-			address.sin_port = 0;
-			EXPECT_GE(listen_fd_, 0);
-			EXPECT_EQ(::bind(listen_fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
-			EXPECT_EQ(::listen(listen_fd_, 1), 0);
-			socklen_t length = sizeof(address);
-			EXPECT_EQ(::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&address), &length), 0);
-			port_ = ntohs(address.sin_port);
-			worker_ = std::thread(&PublicationServer::serve, this, body);
-		}
+		explicit PublicationServer(const std::string& body) { worker_ = std::thread(&PublicationServer::serve, this, body); }
 
 		~PublicationServer(void)
 		{
@@ -114,10 +102,10 @@ namespace
 			{
 				worker_.join();
 			}
-			::close(listen_fd_);
+			listener_.close();
 		}
 
-		auto url(void) const -> std::string { return std::format("http://127.0.0.1:{}", port_); }
+		auto url(void) const -> std::string { return std::format("http://127.0.0.1:{}", listener_.port()); }
 
 		auto request(void) -> std::string
 		{
@@ -130,22 +118,12 @@ namespace
 		{
 			while (!stopping_)
 			{
-				pollfd descriptor{ listen_fd_, POLLIN, 0 };
-				if (::poll(&descriptor, 1, 50) <= 0)
+				const auto client = listener_.next();
+				if (client == TestSupport::kInvalidSocket)
 				{
 					continue;
 				}
-				const int client = ::accept(listen_fd_, nullptr, nullptr);
-				if (client < 0)
-				{
-					return;
-				}
-				timeval timeout{ 2, 0 };
-				::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-#ifdef __APPLE__
-				int no_sigpipe = 1;
-				::setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
-#endif
+
 				std::string request;
 				char buffer[4096];
 				while (request.size() < 1024 * 1024)
@@ -158,6 +136,10 @@ namespace
 					request.append(buffer, static_cast<size_t>(received));
 					const auto header_end = request.find("\r\n\r\n");
 					const auto length_start = request.find("Content-Length: ");
+					if (header_end != std::string::npos && request.starts_with("GET "))
+					{
+						break;
+					}
 					if (header_end != std::string::npos && length_start != std::string::npos)
 					{
 						size_t content_length = 0;
@@ -188,13 +170,12 @@ namespace
 					}
 					offset += static_cast<size_t>(sent);
 				}
-				::close(client);
+				TestSupport::close_socket(client);
 				return;
 			}
 		}
 
-		int listen_fd_{ -1 };
-		uint16_t port_{ 0 };
+		TestSupport::LoopbackListener listener_;
 		std::atomic<bool> stopping_{ false };
 		std::thread worker_;
 		std::mutex mutex_;
@@ -206,43 +187,7 @@ namespace
 	const std::string partial_response
 		= R"({"success":true,"data":{"command":"download_version","targeted":2,"published":1,"deliveries":[{"queue":"pc-001","message_id":"message-1"},{"queue":"pc-002","error":"AccessDenied"}]}})";
 
-	class TemporaryTree
-	{
-	public:
-		TemporaryTree(void)
-		{
-			static int sequence = 0;
-			static const auto token = std::to_string(std::random_device{}());
-
-			root_ = std::filesystem::temp_directory_path() / ("yirang-cli-test-" + token + "-" + std::to_string(++sequence));
-			std::filesystem::create_directories(root_);
-		}
-
-		~TemporaryTree(void)
-		{
-			std::error_code ignored;
-			std::filesystem::remove_all(root_, ignored);
-		}
-
-		TemporaryTree(const TemporaryTree&) = delete;
-		auto operator=(const TemporaryTree&) -> TemporaryTree& = delete;
-
-		auto write(const std::string& name, const std::string& content) const -> std::string
-		{
-			const auto path = root_ / name;
-
-			std::ofstream stream(path, std::ios::binary);
-			stream << content;
-			stream.close();
-
-			return path.string();
-		}
-
-		auto path(void) const -> std::string { return root_.string(); }
-
-	private:
-		std::filesystem::path root_;
-	};
+	using TemporaryTree = TestSupport::TemporaryDirectory;
 
 	auto make_configurations(const std::vector<std::string>& tokens) -> std::shared_ptr<Configurations>
 	{
@@ -471,6 +416,9 @@ TEST(DeployCliTest, DeployManifestCanReissueTheSameDownload)
 	const auto manifest = Release::ReleaseManifest::parse(store->contents().at(manifest_key));
 	ASSERT_TRUE(manifest.has_value());
 	EXPECT_EQ(manifest->release_id, release_id);
+	EXPECT_FALSE(store->contents().at(manifest_key).contains("download_url"));
+	EXPECT_FALSE(store->contents().at(manifest_key).contains("X-Amz-Signature"));
+	EXPECT_TRUE(deployment.at("artifacts").as_array().at(0).as_object().contains("download_url"));
 	EXPECT_FALSE(std::filesystem::exists(store->uploaded().at(manifest_key)));
 
 	PublicationServer server(published_response);
@@ -484,7 +432,12 @@ TEST(DeployCliTest, DeployManifestCanReissueTheSameDownload)
 	const auto command = boost::json::parse(request.substr(request.find("\r\n\r\n") + 4)).as_object();
 	EXPECT_EQ(command.at("command"), "download_version");
 	EXPECT_EQ(command.at("payload").as_object().at("release_id"), deployment.at("release_id"));
-	EXPECT_EQ(command.at("payload").as_object().at("artifacts"), deployment.at("artifacts"));
+	auto reissued = command.at("payload").as_object().at("artifacts").as_array().at(0).as_object();
+	auto original = deployment.at("artifacts").as_array().at(0).as_object();
+	EXPECT_NE(reissued.at("download_url"), original.at("download_url"));
+	reissued.erase("download_url");
+	original.erase("download_url");
+	EXPECT_EQ(reissued, original);
 	EXPECT_FALSE(std::filesystem::exists(store->downloaded_path()));
 }
 
@@ -805,7 +758,12 @@ TEST(DeployCliTest, NonDestructiveCommandsAreNeverHeldForConfirmation)
 
 	for (const auto& name : { "apply_version", "current_status", "rollback_version" })
 	{
-		const auto result = commands.run("command", { name });
+		std::vector<std::string> arguments{ name };
+		if (arguments.front() != "current_status")
+		{
+			arguments.emplace_back("rel_1");
+		}
+		const auto result = commands.run("command", arguments);
 
 		ASSERT_FALSE(result.has_value()) << name;
 		EXPECT_NE(result.error().find("cannot reach"), std::string::npos) << name << " — " << result.error();
@@ -863,4 +821,72 @@ TEST(DeployCliTest, DestructiveCommandRunsWithAnExplicitGroupEvenWithoutAConfigF
 
 	ASSERT_FALSE(result.has_value());
 	EXPECT_NE(result.error().find("cannot reach"), std::string::npos) << result.error();
+}
+
+TEST(DeployCliTest, ApplyAndRollbackRequireExactlyOneValidReleaseBeforeRest)
+{
+	auto configurations = make_configurations({ "--control_plane_url", "http://127.0.0.1:1" });
+	Commands commands(*configurations, nullptr, unreachable_client());
+	for (const auto& name : { "apply_version", "rollback_version" })
+	{
+		for (const auto& arguments : std::vector<std::vector<std::string>>{ { name }, { name, ".staging-bad" }, { name, "v1", "extra" } })
+		{
+			const auto result = commands.run("command", arguments);
+			ASSERT_FALSE(result.has_value());
+			EXPECT_NE(result.error().find("release_id"), std::string::npos);
+		}
+	}
+}
+
+TEST(DeployCliTest, ResultsEscapeTerminalControlsInTableAndPreserveJson)
+{
+	const std::string body
+		= R"({"success":true,"data":{"count":1,"reports":[{"device_id":"pc\u00001","command":"current_status","success":true,"detail":"한글\n\u001b[0m\u009b"}]}})";
+	for (const std::string mode : { "table", "json" })
+	{
+		PublicationServer server(body);
+		auto configurations = make_configurations({ "--control_plane_url", server.url(), "--output_format", mode });
+		auto client = std::make_shared<RestClient>(server.url(), "", std::chrono::seconds(3));
+		Commands commands(*configurations, nullptr, client);
+		std::ostringstream output;
+		auto* previous = std::cout.rdbuf(output.rdbuf());
+		const auto result = commands.run("results", { "history", "100" });
+		std::cout.rdbuf(previous);
+		ASSERT_TRUE(result.has_value()) << result.error();
+		EXPECT_TRUE(server.request().contains("/api/v1/results?view=history&offset=100"));
+		if (mode == "json")
+		{
+			EXPECT_EQ(output.str(), body + "\n");
+		}
+		else
+		{
+			EXPECT_TRUE(output.str().contains(R"(pc\u00001)"));
+			EXPECT_TRUE(output.str().contains(R"(한글\u000a\u001b[0m\u009b)"));
+			EXPECT_FALSE(output.str().contains('\x1b'));
+		}
+	}
+}
+
+TEST(DeployCliTest, InvalidConfigurationCannotPublishToTheWholeFleet)
+{
+	TemporaryTree tree;
+	for (const auto* field : { R"("target_group":null)", R"("target_group":"\u0000kiosk")", R"("target_group":false)", R"("upload_file_list":["app\u0000.exe"])",
+							   R"("upload_file_list":[7])" })
+	{
+		const auto path = tree.write("fleet.json", std::string(R"({"control_plane_url":"http://127.0.0.1:1",)") + field + "}");
+		const auto config = make_configurations({ "--config_path", path, "--confirm", "clean_old_version" });
+		EXPECT_FALSE(config->validate_required().has_value()) << field;
+		Commands commands(*config, nullptr, unreachable_client());
+		const auto sent = commands.run("command", { "clean_old_version" });
+		ASSERT_FALSE(sent.has_value());
+		EXPECT_EQ(sent.error().find("cannot reach"), std::string::npos);
+	}
+}
+
+TEST(RestClientTest, RejectsControlCharactersInAuthorizationHeaders)
+{
+	RestClient client("http://127.0.0.1:1", "invalid\r\nvalue", std::chrono::seconds(1));
+	auto response = client.get("/healthz");
+	ASSERT_FALSE(response.has_value());
+	EXPECT_NE(response.error().find("api_token"), std::string::npos);
 }

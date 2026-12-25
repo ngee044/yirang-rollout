@@ -20,7 +20,7 @@ while [ $# -gt 0 ]; do
 		--target) TARGET="${2:?--target requires a name}"; shift 2 ;;
 		-j) JOBS="${2:?-j requires a number}"; shift 2 ;;
 		-j*) JOBS="${1#-j}"; shift ;;
-		-h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+		-h|--help) printf '%s\n' '사용법  ./build.sh [--release|--debug] [--clean] [--target 이름] [-j 작업수]' '기본값은 Release입니다. --clean은 build/ 전체를 지웁니다.'; exit 0 ;;
 		*) echo "[build.sh] unknown option: $1" >&2; exit 1 ;;
 	esac
 done

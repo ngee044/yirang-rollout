@@ -10,6 +10,7 @@
 
 	"queue_url": "",
 	"result_queue_url": "",
+	"visibility_timeout_seconds": 300,
 	"poll_wait_seconds": 20,
 
 	"version_root": "",
@@ -29,6 +30,7 @@
 		"arguments": [],
 		"working_directory": "",
 		"stop_timeout_seconds": 30,
+		"watchdog_enabled": false,
 		"startup_timeout_seconds": 60
 	},
 
@@ -40,7 +42,7 @@
 		"expected_status": 200,
 		"timeout_ms": 2000,
 		"interval_ms": 1000,
-		"success_threshold": 1,
+		"success_threshold": 2,
 		"failure_threshold": 3
 	}
 }

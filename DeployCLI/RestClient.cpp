@@ -88,6 +88,7 @@ namespace DeployCli
 
 		std::string response_body;
 		curl_easy_setopt(handle.get(), CURLOPT_URL, url.c_str());
+		curl_easy_setopt(handle.get(), CURLOPT_NOPROXY, "localhost,127.0.0.0/8,::1");
 		curl_easy_setopt(handle.get(), CURLOPT_TIMEOUT, static_cast<long>(timeout_.count()));
 		curl_easy_setopt(handle.get(), CURLOPT_NOSIGNAL, 1L);
 		curl_easy_setopt(handle.get(), CURLOPT_WRITEFUNCTION, append_body);
@@ -105,6 +106,10 @@ namespace DeployCli
 
 		if (!api_token_.empty())
 		{
+			if (api_token_.find_first_of("\r\n") != std::string::npos || api_token_.contains('\0'))
+			{
+				return std::unexpected("api_token contains invalid header characters");
+			}
 			handle.add_header(std::format("Authorization: Bearer {}", api_token_));
 		}
 

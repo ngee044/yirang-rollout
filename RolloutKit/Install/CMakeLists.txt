@@ -1,6 +1,6 @@
 set(LIBRARY_NAME Install)
 
-project(${LIBRARY_NAME} VERSION 0.1.0 LANGUAGES CXX)
+project(${LIBRARY_NAME} VERSION ${YIRANG_VERSION} LANGUAGES CXX)
 
 set(HEADER_FILES
     InstallTypes.h
@@ -17,4 +17,4 @@ target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 find_package(Boost REQUIRED COMPONENTS json)
 
-target_link_libraries(${LIBRARY_NAME} PUBLIC Boost::json)
+target_link_libraries(${LIBRARY_NAME} PUBLIC Storage Release Boost::json)

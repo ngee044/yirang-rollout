@@ -1,6 +1,7 @@
 #include "Configurations.h"
-#include "StoragePaths.h"
+#include "AgentStorage.h"
 
+#include "ConfigurationReader.h"
 #include "Converter.h"
 #include "File.h"
 #include "Logger.h"
@@ -28,6 +29,7 @@ namespace YirangAgent
 		, queue_url_("")
 		, result_queue_url_("")
 		, poll_wait_seconds_(20)
+		, visibility_timeout_seconds_(300)
 		, version_root_("")
 		, service_root_("")
 		, keep_previous_releases_(2)
@@ -42,6 +44,7 @@ namespace YirangAgent
 		, service_working_directory_("")
 		, stop_timeout_seconds_(30)
 		, startup_timeout_seconds_(60)
+		, watchdog_enabled_(false)
 		, health_kind_("process")
 		, health_host_("127.0.0.1")
 		, health_port_(0)
@@ -49,7 +52,7 @@ namespace YirangAgent
 		, health_expected_status_(200)
 		, health_timeout_ms_(2000)
 		, health_interval_ms_(1000)
-		, health_success_threshold_(1)
+		, health_success_threshold_(2)
 		, health_failure_threshold_(3)
 	{
 		root_path_ = arguments.program_folder();
@@ -67,6 +70,18 @@ namespace YirangAgent
 		load();
 		parse(arguments);
 		validate_configuration();
+	}
+
+	auto Configurations::resolve_service_paths(void) -> void
+	{
+		const auto base = std::filesystem::path(config_path_).parent_path();
+		for (auto* value : { &log_root_path_, &version_root_, &service_root_ })
+		{
+			if (!value->empty() && !std::filesystem::path(*value).has_root_path())
+			{
+				*value = (base / *value).lexically_normal().string();
+			}
+		}
 	}
 
 	auto Configurations::root_path(void) const -> std::string { return root_path_; }
@@ -89,6 +104,7 @@ namespace YirangAgent
 
 	auto Configurations::result_queue_url(void) const -> std::string { return result_queue_url_; }
 
+	auto Configurations::visibility_timeout_seconds(void) const -> int { return visibility_timeout_seconds_; }
 	auto Configurations::poll_wait_seconds(void) const -> int { return poll_wait_seconds_; }
 
 	auto Configurations::version_root(void) const -> std::string { return version_root_; }
@@ -117,6 +133,8 @@ namespace YirangAgent
 
 	auto Configurations::stop_timeout_seconds(void) const -> int { return stop_timeout_seconds_; }
 
+	auto Configurations::watchdog_enabled(void) const -> bool { return watchdog_enabled_; }
+
 	auto Configurations::startup_timeout_seconds(void) const -> int { return startup_timeout_seconds_; }
 
 	auto Configurations::health_kind(void) const -> std::string { return health_kind_; }
@@ -139,6 +157,11 @@ namespace YirangAgent
 
 	auto Configurations::validate_required(void) const -> std::expected<void, std::string>
 	{
+		if (!loaded_)
+		{
+			return loaded_;
+		}
+
 		if (device_id_.empty())
 		{
 			return std::unexpected("device_id is required");
@@ -165,17 +188,26 @@ namespace YirangAgent
 	auto Configurations::load(void) -> void
 	{
 		File source;
-		auto opened = source.open(config_path_, std::ios::in | std::ios::binary, std::locale(""));
+		std::expected<void, std::string> opened;
+		try
+		{
+			opened = source.open(config_path_, std::ios::in | std::ios::binary, std::locale::classic());
+		}
+		catch (const std::exception& exception)
+		{
+			Logger::handle().write(LogTypes::Warning, std::format("cannot open configuration file: {}", exception.what()));
+			return;
+		}
 		if (!opened)
 		{
-			Logger::handle().write(LogTypes::Warning, std::format("cannot open configuration file (defaults applied): {}", config_path_));
+			Logger::handle().write(LogTypes::Warning, std::format("cannot open configuration file: {}", config_path_));
 			return;
 		}
 
 		auto source_data = source.read_bytes();
 		if (!source_data)
 		{
-			Logger::handle().write(LogTypes::Warning, std::format("cannot read configuration file (defaults applied): {}", source_data.error()));
+			loaded_ = std::unexpected(std::format("cannot read configuration file: {}", source_data.error()));
 			return;
 		}
 
@@ -186,145 +218,53 @@ namespace YirangAgent
 		}
 		catch (const std::exception& exception)
 		{
-			Logger::handle().write(LogTypes::Error, std::format("cannot parse configuration file (defaults applied): {}", exception.what()));
+			loaded_ = std::unexpected(std::format("cannot parse configuration file: {}", exception.what()));
 			return;
 		}
 
 		if (!parsed_value.is_object())
 		{
-			Logger::handle().write(LogTypes::Error, "configuration root is not a JSON object (defaults applied)");
+			loaded_ = std::unexpected("configuration root is not a JSON object");
 			return;
 		}
 
-		auto message = parsed_value.as_object();
-
-		auto read_string = [&message](const char* key, std::string& target) -> void
-		{
-			if (message.contains(key) && message.at(key).is_string())
-			{
-				target = message.at(key).as_string().c_str();
-			}
-		};
-		auto read_int = [&message](const char* key, int& target) -> void
-		{
-			if (message.contains(key) && message.at(key).is_int64())
-			{
-				target = (int)message.at(key).as_int64();
-			}
-		};
-
-		auto read_bool = [&message](const char* key, bool& target) -> void
-		{
-			if (message.contains(key) && message.at(key).is_bool())
-			{
-				target = message.at(key).as_bool();
-			}
-		};
-
-		read_string("main_title", main_title_);
-		read_int("write_file_log", write_file_log_);
-		read_int("write_console_log", write_console_log_);
-		read_int("write_interval", write_interval_);
-		read_string("log_root_path", log_root_path_);
-
-		read_string("device_id", device_id_);
-		read_string("group", group_);
-
-		read_string("queue_url", queue_url_);
-		read_string("result_queue_url", result_queue_url_);
-		read_int("poll_wait_seconds", poll_wait_seconds_);
-
-		read_string("version_root", version_root_);
-		read_string("service_root", service_root_);
-		read_int("keep_previous_releases", keep_previous_releases_);
-
-		read_string("s3_bucket", s3_bucket_);
-		read_string("s3_region", s3_region_);
-		read_string("s3_endpoint", s3_endpoint_);
-		read_string("queue_region", queue_region_);
-		read_string("queue_endpoint", queue_endpoint_);
-		read_bool("allow_insecure_tls", allow_insecure_tls_);
-
-		auto read_nested = [&message](const char* section, auto&& reader) -> void
-		{
-			if (message.contains(section) && message.at(section).is_object())
-			{
-				reader(message.at(section).as_object());
-			}
-		};
-
-		read_nested("service",
-					[this](const boost::json::object& section) -> void
-					{
-						if (section.contains("executable") && section.at("executable").is_string())
-						{
-							service_executable_ = section.at("executable").as_string().c_str();
-						}
-						if (section.contains("working_directory") && section.at("working_directory").is_string())
-						{
-							service_working_directory_ = section.at("working_directory").as_string().c_str();
-						}
-						if (section.contains("stop_timeout_seconds") && section.at("stop_timeout_seconds").is_int64())
-						{
-							stop_timeout_seconds_ = (int)section.at("stop_timeout_seconds").as_int64();
-						}
-						if (section.contains("startup_timeout_seconds") && section.at("startup_timeout_seconds").is_int64())
-						{
-							startup_timeout_seconds_ = (int)section.at("startup_timeout_seconds").as_int64();
-						}
-						if (section.contains("arguments") && section.at("arguments").is_array())
-						{
-							service_arguments_.clear();
-							for (const auto& element : section.at("arguments").as_array())
-							{
-								if (element.is_string())
-								{
-									service_arguments_.push_back(element.as_string().c_str());
-								}
-							}
-						}
-					});
-
-		read_nested("health",
-					[this](const boost::json::object& section) -> void
-					{
-						if (section.contains("kind") && section.at("kind").is_string())
-						{
-							health_kind_ = section.at("kind").as_string().c_str();
-						}
-						if (section.contains("host") && section.at("host").is_string())
-						{
-							health_host_ = section.at("host").as_string().c_str();
-						}
-						if (section.contains("path") && section.at("path").is_string())
-						{
-							health_path_ = section.at("path").as_string().c_str();
-						}
-						if (section.contains("port") && section.at("port").is_int64())
-						{
-							health_port_ = (int)section.at("port").as_int64();
-						}
-						if (section.contains("expected_status") && section.at("expected_status").is_int64())
-						{
-							health_expected_status_ = (int)section.at("expected_status").as_int64();
-						}
-						if (section.contains("timeout_ms") && section.at("timeout_ms").is_int64())
-						{
-							health_timeout_ms_ = (int)section.at("timeout_ms").as_int64();
-						}
-						if (section.contains("interval_ms") && section.at("interval_ms").is_int64())
-						{
-							health_interval_ms_ = (int)section.at("interval_ms").as_int64();
-						}
-						if (section.contains("success_threshold") && section.at("success_threshold").is_int64())
-						{
-							health_success_threshold_ = (int)section.at("success_threshold").as_int64();
-						}
-						if (section.contains("failure_threshold") && section.at("failure_threshold").is_int64())
-						{
-							health_failure_threshold_ = (int)section.at("failure_threshold").as_int64();
-						}
-					});
+		Storage::ConfigurationReader reader(parsed_value.as_object());
+		reader.read("main_title", main_title_);
+		reader.read("write_file_log", write_file_log_);
+		reader.read("write_console_log", write_console_log_);
+		reader.read("write_interval", write_interval_);
+		reader.read("log_root_path", log_root_path_);
+		reader.read("device_id", device_id_);
+		reader.read("group", group_);
+		reader.read("queue_url", queue_url_);
+		reader.read("result_queue_url", result_queue_url_);
+		reader.read("poll_wait_seconds", poll_wait_seconds_);
+		reader.read("visibility_timeout_seconds", visibility_timeout_seconds_);
+		reader.read("version_root", version_root_);
+		reader.read("service_root", service_root_);
+		reader.read("keep_previous_releases", keep_previous_releases_);
+		reader.read("s3_bucket", s3_bucket_);
+		reader.read("s3_region", s3_region_);
+		reader.read("s3_endpoint", s3_endpoint_);
+		reader.read("queue_region", queue_region_);
+		reader.read("queue_endpoint", queue_endpoint_);
+		reader.read("allow_insecure_tls", allow_insecure_tls_);
+		reader.read("service.executable", service_executable_);
+		reader.read("service.working_directory", service_working_directory_);
+		reader.read("service.arguments", service_arguments_);
+		reader.read("service.stop_timeout_seconds", stop_timeout_seconds_);
+		reader.read("service.startup_timeout_seconds", startup_timeout_seconds_);
+		reader.read("service.watchdog_enabled", watchdog_enabled_);
+		reader.read("health.kind", health_kind_);
+		reader.read("health.host", health_host_);
+		reader.read("health.path", health_path_);
+		reader.read("health.port", health_port_);
+		reader.read("health.expected_status", health_expected_status_);
+		reader.read("health.timeout_ms", health_timeout_ms_);
+		reader.read("health.interval_ms", health_interval_ms_);
+		reader.read("health.success_threshold", health_success_threshold_);
+		reader.read("health.failure_threshold", health_failure_threshold_);
+		loaded_ = reader.result();
 	}
 
 	auto Configurations::parse(const ArgumentParser& arguments) -> void
@@ -443,6 +383,10 @@ namespace YirangAgent
 			write_interval_ = 1000;
 		}
 
+		if (visibility_timeout_seconds_ < 1 || visibility_timeout_seconds_ > 43200)
+		{
+			visibility_timeout_seconds_ = 300;
+		}
 		if (poll_wait_seconds_ < 0 || poll_wait_seconds_ > 20)
 		{
 			poll_wait_seconds_ = 20;
