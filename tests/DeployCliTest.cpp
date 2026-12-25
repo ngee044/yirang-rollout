@@ -156,20 +156,7 @@ namespace
 				}
 
 				const auto response = std::format("HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.size(), body);
-				size_t offset = 0;
-				while (offset < response.size())
-				{
-#ifdef MSG_NOSIGNAL
-					const auto sent = ::send(client, response.data() + offset, response.size() - offset, MSG_NOSIGNAL);
-#else
-					const auto sent = ::send(client, response.data() + offset, response.size() - offset, 0);
-#endif
-					if (sent <= 0)
-					{
-						break;
-					}
-					offset += static_cast<size_t>(sent);
-				}
+				TestSupport::send_response(client, response);
 				TestSupport::close_socket(client);
 				return;
 			}

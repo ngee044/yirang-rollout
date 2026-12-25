@@ -11,7 +11,10 @@
 #endif
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <climits>
 #include <cstdint>
+#include <string_view>
 
 namespace TestSupport
 {
@@ -24,6 +27,24 @@ namespace TestSupport
 	inline constexpr Socket kInvalidSocket = -1;
 	inline auto close_socket(Socket socket) -> void { ::close(socket); }
 #endif
+
+	inline auto send_response(Socket client, std::string_view response) -> void
+	{
+		while (!response.empty())
+		{
+			const auto count = static_cast<int>(std::min<size_t>(response.size(), INT_MAX));
+#ifdef MSG_NOSIGNAL
+			const auto sent = ::send(client, response.data(), count, MSG_NOSIGNAL);
+#else
+			const auto sent = ::send(client, response.data(), count, 0);
+#endif
+			if (sent <= 0)
+			{
+				return;
+			}
+			response.remove_prefix(static_cast<size_t>(sent));
+		}
+	}
 
 	class LoopbackListener
 	{

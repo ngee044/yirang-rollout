@@ -504,7 +504,7 @@ TEST(DeploymentEngineTest, StartActiveRunsWithRelativeServiceAndWorkingDirectori
 		struct StopGuard
 		{
 			DeploymentEngine& engine;
-			~StopGuard(void) { engine.stop(); }
+			~StopGuard(void) { (void)engine.stop(); }
 		} guard{ engine };
 
 		const auto resumed = engine.start_active();

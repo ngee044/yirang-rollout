@@ -58,6 +58,8 @@ jobs:
           call scripts\build.bat Release
           if errorlevel 1 exit /b 1
           ctest --test-dir build -C Release --no-tests=error --output-on-failure
+          if errorlevel 1 exit /b 1
+          ctest --test-dir build -C Release --no-tests=error --output-on-failure --repeat until-fail:10 -R "^ProcessSupervisorTest[.](StopsStubbornDescendantsEvenIfLeaderHasExited|AdoptsAfterOriginalSupervisorReleasesHandles)$"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: runner.os == 'Windows'
         with:

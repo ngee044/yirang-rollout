@@ -110,7 +110,7 @@ namespace Process
 
 		auto job_name(const ProcessHandle& handle) -> std::wstring { return std::format(L"Local\\YirangRollout-{}-{}", handle.id, handle.start_token); }
 
-		auto wait_empty(HANDLE job, std::chrono::seconds timeout) -> std::expected<bool, std::string>
+		auto wait_stopped(HANDLE job, HANDLE process, std::chrono::seconds timeout) -> std::expected<bool, std::string>
 		{
 			const auto deadline = std::chrono::steady_clock::now() + timeout;
 			for (;;)
@@ -122,7 +122,15 @@ namespace Process
 				}
 				if (state.ActiveProcesses == 0)
 				{
-					return true;
+					const auto result = WaitForSingleObject(process, 0);
+					if (result == WAIT_OBJECT_0)
+					{
+						return true;
+					}
+					if (result != WAIT_TIMEOUT)
+					{
+						return std::unexpected(windows_error("WaitForSingleObject"));
+					}
 				}
 				if (std::chrono::steady_clock::now() >= deadline)
 				{
@@ -336,34 +344,35 @@ namespace Process
 			return std::unexpected(item.error());
 		}
 		const auto job = (*item)->job.get();
+		const auto process = (*item)->process.get();
 		EnumWindows(close_window, reinterpret_cast<LPARAM>(job));
-		if (WaitForSingleObject((*item)->process.get(), 0) == WAIT_TIMEOUT)
+		if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT)
 		{
 			GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, static_cast<DWORD>(handle.id));
 		}
-		auto empty = wait_empty(job, timeout);
-		if (!empty)
+		auto stopped = wait_stopped(job, process, timeout);
+		if (!stopped)
 		{
-			return std::unexpected(empty.error());
+			return std::unexpected(stopped.error());
 		}
-		if (!*empty)
+		if (!*stopped)
 		{
 			if (!TerminateJobObject(job, 1))
 			{
 				return std::unexpected(windows_error("TerminateJobObject"));
 			}
-			empty = wait_empty(job, std::chrono::seconds(5));
-			if (!empty || !*empty)
+			stopped = wait_stopped(job, process, std::chrono::seconds(5));
+			if (!stopped || !*stopped)
 			{
-				return std::unexpected(empty ? "processes remain after TerminateJobObject" : empty.error());
+				return std::unexpected(stopped ? "processes remain after TerminateJobObject" : stopped.error());
 			}
 		}
-		auto stopped = process_status((*item)->process.get());
-		if (!stopped || stopped->state == ProcessState::Running)
+		const auto final_status = process_status(process);
+		if (!final_status)
 		{
-			return std::unexpected(stopped ? "process still running after job termination" : stopped.error());
+			return std::unexpected(final_status.error());
 		}
-		finished_ = std::pair{ handle, *stopped };
+		finished_ = std::pair{ handle, *final_status };
 		instances_.erase(handle.id);
 		return {};
 	}

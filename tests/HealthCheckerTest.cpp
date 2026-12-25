@@ -82,7 +82,7 @@ namespace
 				}
 				char discard[1024] = {};
 				(void)::recv(client, discard, sizeof(discard), 0);
-				(void)::send(client, response.data(), response.size(), 0);
+				TestSupport::send_response(client, response);
 
 				TestSupport::close_socket(client);
 			}

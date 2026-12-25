@@ -36,7 +36,7 @@ namespace
 	{
 		WindowsProcessSupervisor& supervisor;
 		ProcessHandle handle;
-		~StopGuard(void) { supervisor.stop(handle, 0s); }
+		~StopGuard(void) { (void)supervisor.stop(handle, 0s); }
 	};
 }
 
@@ -112,6 +112,7 @@ TEST(ProcessSupervisorTest, StopsStubbornDescendantsEvenIfLeaderHasExited)
 		}
 		const auto stopped = supervisor.stop(*handle, 0s);
 		ASSERT_TRUE(stopped.has_value()) << stopped.error();
+		EXPECT_EQ(supervisor.status(*handle)->state, ProcessState::Exited);
 		EXPECT_EQ(WaitForSingleObject(child.get(), 2000), WAIT_OBJECT_0);
 	}
 }
@@ -145,8 +146,13 @@ TEST(ProcessSupervisorTest, AdoptsAfterOriginalSupervisorReleasesHandles)
 	auto adopted = resumed.adopt(saved);
 	ASSERT_TRUE(adopted.has_value()) << adopted.error();
 	StopGuard guard{ resumed, *adopted };
+	WindowsHandle process(OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(adopted->id)));
+	ASSERT_TRUE(process);
 	EXPECT_EQ(resumed.status(*adopted)->state, ProcessState::Running);
-	EXPECT_TRUE(resumed.stop(*adopted, 0s).has_value());
+	const auto stopped = resumed.stop(*adopted, 0s);
+	ASSERT_TRUE(stopped.has_value()) << stopped.error();
+	EXPECT_EQ(WaitForSingleObject(process.get(), 0), WAIT_OBJECT_0);
+	EXPECT_EQ(resumed.status(*adopted)->state, ProcessState::Exited);
 }
 
 TEST(ProcessIdentityTest, BootIdentityAndStartTokenArePresentAndStable)
@@ -177,7 +183,7 @@ TEST(ProcessSupervisorTest, RejectsLaunchBeforeExecutableCanRun)
 	auto result = supervisor.start(options);
 	if (result)
 	{
-		supervisor.stop(*result, std::chrono::seconds(1));
+		EXPECT_TRUE(supervisor.stop(*result, std::chrono::seconds(1)).has_value());
 	}
 	ASSERT_FALSE(result.has_value());
 	EXPECT_TRUE(prepared);
