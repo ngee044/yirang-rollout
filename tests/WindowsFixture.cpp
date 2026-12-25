@@ -48,7 +48,13 @@ auto main(int argc, char* argv[]) -> int
 		}
 		CloseHandle(child.hThread);
 		CloseHandle(child.hProcess);
-		std::ofstream("child.txt") << child.dwProcessId;
+		std::ofstream pid("child.tmp");
+		pid << child.dwProcessId;
+		pid.close();
+		if (!pid || !MoveFileExW(L"child.tmp", L"child.txt", MOVEFILE_WRITE_THROUGH))
+		{
+			return 4;
+		}
 		if (mode == "orphan")
 		{
 			return 0;

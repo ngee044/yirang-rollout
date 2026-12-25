@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <limits>
 #include <mutex>
 #include <utility>
 
@@ -12,6 +14,9 @@ namespace YirangAgent
 		wchar_t name[] = L"YirangAgent";
 		SERVICE_STATUS_HANDLE service = nullptr;
 		std::mutex status_mutex;
+		DWORD current_state = SERVICE_STOPPED;
+		DWORD checkpoint = 0;
+		DWORD wait_hint = 120000;
 		std::atomic<bool>* stopping = nullptr;
 		std::function<int(void)> entry;
 		int exit_code = 1;
@@ -28,9 +33,11 @@ namespace YirangAgent
 			}
 			if (state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING)
 			{
-				status.dwWaitHint = 120000;
-				status.dwCheckPoint = 1;
+				status.dwWaitHint = wait_hint;
+				status.dwCheckPoint = state == current_state ? checkpoint + 1 : 1;
 			}
+			current_state = state;
+			checkpoint = status.dwCheckPoint;
 			return SetServiceStatus(service, &status) != FALSE;
 		}
 
@@ -54,12 +61,17 @@ namespace YirangAgent
 
 		auto WINAPI service_main(DWORD, wchar_t**) -> void
 		{
-			service = RegisterServiceCtrlHandlerExW(name, control, nullptr);
-			if (!service)
+			bool started = false;
 			{
-				return;
+				std::scoped_lock guard(status_mutex);
+				service = RegisterServiceCtrlHandlerExW(name, control, nullptr);
+				if (!service)
+				{
+					return;
+				}
+				started = report_status(SERVICE_START_PENDING);
 			}
-			if (report_status(SERVICE_START_PENDING))
+			if (started)
 			{
 				exit_code = entry();
 			}
@@ -79,6 +91,20 @@ namespace YirangAgent
 			return 1;
 		}
 		return exit_code;
+	}
+
+	auto service_progress(std::chrono::milliseconds wait) -> void
+	{
+		std::scoped_lock guard(status_mutex);
+		if (!service || (current_state != SERVICE_START_PENDING && current_state != SERVICE_STOP_PENDING))
+		{
+			return;
+		}
+		if (wait.count() > 0)
+		{
+			wait_hint = static_cast<DWORD>(std::clamp<std::chrono::milliseconds::rep>(wait.count(), 120000, std::numeric_limits<DWORD>::max()));
+		}
+		report_status(current_state);
 	}
 
 	auto service_ready(void) -> void

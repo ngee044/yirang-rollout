@@ -3,6 +3,7 @@
 #include "AgentStorage.h"
 #ifdef _WIN32
 #include "WindowsService.h"
+#include <algorithm>
 #endif
 
 #include "ArgumentParser.h"
@@ -162,6 +163,13 @@ static auto run_agent(int32_t argc, char* argv[], bool as_service = false) -> in
 		std::signal(SIGINT, request_stop);
 		std::signal(SIGTERM, request_stop);
 
+#ifdef _WIN32
+		using namespace std::chrono;
+		const auto transition = seconds(configurations->startup_timeout_seconds()) + seconds(configurations->stop_timeout_seconds())
+								+ milliseconds(configurations->health_interval_ms()) + milliseconds(configurations->health_timeout_ms());
+		service_progress(std::max(2 * transition, milliseconds(seconds(configurations->visibility_timeout_seconds()))) + seconds(30));
+#endif
+
 		auto store = std::make_shared<Artifact::PresignedDownload>(make_store_options(*configurations));
 
 		std::shared_ptr<Messaging::IMessagePublisher> publisher = std::make_shared<Messaging::SqsMessagePublisher>(make_queue_options(*configurations));
@@ -191,12 +199,18 @@ static auto run_agent(int32_t argc, char* argv[], bool as_service = false) -> in
 			}
 		}
 
+#ifdef _WIN32
+		service_progress();
+#endif
 		Messaging::SqsMessageConsumer consumer(make_queue_options(*configurations));
 
 		auto registered = consumer.handler(
 			[service](const std::string& body) -> std::expected<void, std::string>
 			{
 				auto handled = service->handle(body);
+#ifdef _WIN32
+				service_progress();
+#endif
 				if (!handled)
 				{
 					Logger::handle().write(LogTypes::Error, std::format("message handling failed: {}", handled.error()));
@@ -238,6 +252,9 @@ static auto run_agent(int32_t argc, char* argv[], bool as_service = false) -> in
 				}
 
 				Logger::handle().write(LogTypes::Information, "stop requested");
+#ifdef _WIN32
+				service_progress();
+#endif
 				consumer.stop();
 			}
 		}

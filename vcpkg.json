@@ -1,5 +1,16 @@
 {
     "builtin-baseline": "40f3c709db80acf154ac4b17a1f83c564ebd022e",
+    "vcpkg-configuration": {
+        "registries": [
+            {
+                "kind": "git",
+                "repository": "https://github.com/microsoft/vcpkg",
+                "baseline": "0455f51aaf035ed2e57a362ee0fc45e7d03dd2d3",
+                "reference": "0455f51aaf035ed2e57a362ee0fc45e7d03dd2d3",
+                "packages": ["vcpkg-boost"]
+            }
+        ]
+    },
     "dependencies": [
         "gtest",
         "lz4",
