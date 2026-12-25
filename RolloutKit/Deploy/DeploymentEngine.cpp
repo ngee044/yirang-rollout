@@ -512,6 +512,15 @@ namespace Deploy
 			return std::unexpected(kNoActiveRelease);
 		}
 
+		if (current->replacing_active)
+		{
+			auto recovered = installer_->recover_interrupted();
+			if (!recovered)
+			{
+				return recovered;
+			}
+		}
+
 		const auto& release_id = current.value().active;
 		if (!handle_)
 		{

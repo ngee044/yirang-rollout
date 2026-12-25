@@ -1355,3 +1355,28 @@ TEST(DeploymentEngineTest, PendingReplacementPreservesTheOriginalUntilReadinessI
 		EXPECT_FALSE(fixture.installer->state()->replacing_active);
 	}
 }
+
+TEST(DeploymentEngineTest, RestartCannotConfirmAReplacementAfterItsOriginalWasRestored)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	const auto source = tree.stage("v1");
+	ASSERT_TRUE(fixture.engine->apply("v1", source).has_value());
+	ASSERT_TRUE(fixture.engine->stop().has_value());
+	tree.write("service/releases/v1/app.exe", "original");
+	ASSERT_TRUE(fixture.installer->stage("v1", source).has_value());
+	ASSERT_TRUE(fixture.installer->replace_active("v1", "failed").has_value());
+	const auto blocked = tree.path("service/state.json.tmp");
+	ASSERT_TRUE(std::filesystem::create_directory(blocked));
+	ASSERT_FALSE(fixture.installer->rollback(true).has_value());
+	ASSERT_EQ(tree.read("service/releases/v1/app.exe"), "original");
+	ASSERT_TRUE(fixture.installer->state()->replacing_active);
+	EXPECT_FALSE(fixture.engine->restart().has_value());
+	EXPECT_EQ(fixture.supervisor->started().size(), 1u);
+	ASSERT_TRUE(std::filesystem::remove(blocked));
+
+	ASSERT_TRUE(fixture.engine->restart().has_value());
+	EXPECT_TRUE(fixture.engine->running());
+	EXPECT_TRUE(fixture.installer->state()->request_id.empty());
+	EXPECT_FALSE(fixture.engine->confirm_redelivery("v1", "failed").has_value());
+}
