@@ -1345,3 +1345,106 @@ TEST(AgentServiceTest, TransientDownloadReservesTheRequestUntilTheSamePayloadSuc
 	ASSERT_TRUE(second.handle(download).has_value());
 	EXPECT_EQ(store->attempts, 4);
 }
+
+TEST(AgentStorageTest, CurrentDirectoryUsesTheSameExternalJournalAsItsAbsolutePath)
+{
+	const auto cache = std::filesystem::canonical(".");
+	auto relative = command_history_path(".", {});
+	ASSERT_TRUE(relative.has_value());
+	EXPECT_EQ(*relative, cache.parent_path() / ("." + cache.filename().string() + ".commands.json"));
+	EXPECT_EQ(relative, command_history_path(cache.string(), {}));
+}
+
+TEST(AgentStorageTest, PreservesLegacyJournalInsideCacheWithoutBlockingAReleaseDirectory)
+{
+	TemporaryTree tree;
+	const auto legacy = tree.write("versions/...commands.json", "previous");
+	{
+		AgentStorage storage;
+		auto ready = storage.prepare(tree.version_root(), tree.service_root());
+		ASSERT_FALSE(ready.has_value());
+		EXPECT_TRUE(ready.error().contains("legacy command history"));
+		EXPECT_EQ(tree.read("versions/...commands.json"), "previous");
+	}
+	std::filesystem::rename(legacy, tree.path(".versions.commands.json"));
+	tree.make_version("...commands.json");
+	AgentStorage storage;
+	EXPECT_TRUE(storage.prepare(tree.version_root(), tree.service_root()).has_value());
+}
+
+TEST(AgentServiceTest, AddingServiceRootReplaysCacheCleanupWithoutDeletingNewFiles)
+{
+	TemporaryTree tree;
+	tree.make_version("old");
+	AgentOptions options;
+	options.version_root = tree.version_root();
+	options.result_queue_url = "https://sqs.example/results";
+	auto publisher = std::make_shared<RecordingPublisher>();
+	const auto clean = envelope(Commands::kCleanOldVersion, R"({"request_id":"clean-1"})");
+	AgentService first(options, nullptr, publisher);
+	ASSERT_TRUE(first.handle(clean).has_value());
+	ASSERT_FALSE(std::filesystem::exists(tree.path("versions/old")));
+	const auto result = publisher->body();
+	const auto history = tree.read(".versions.commands.json");
+	ASSERT_FALSE(history.empty());
+	const auto fresh = tree.make_version("fresh");
+	options.service_root = tree.service_root();
+	AgentService resumed(options, nullptr, publisher);
+	ASSERT_TRUE(resumed.handle(clean).has_value());
+	EXPECT_EQ(publisher->body(), result);
+	EXPECT_TRUE(std::filesystem::exists(fresh));
+	ASSERT_TRUE(resumed.handle(envelope(Commands::kCleanOldVersion, R"({"request_id":"clean-1","extra":true})")).has_value());
+	EXPECT_TRUE(publisher->body().contains("already used"));
+	EXPECT_TRUE(std::filesystem::exists(fresh));
+	ASSERT_TRUE(resumed.handle(envelope(Commands::kCleanOldVersion, R"({"request_id":"clean-2"})")).has_value());
+	EXPECT_FALSE(std::filesystem::exists(fresh));
+	EXPECT_EQ(tree.read(".versions.commands.json"), history);
+	EXPECT_TRUE(tree.read("service/commands.json").contains("clean-2"));
+}
+
+TEST(AgentServiceTest, InvalidCacheHistoryPreventsUntrackedCleanupAfterEnablingService)
+{
+	TemporaryTree tree;
+	auto fresh = tree.make_version("fresh");
+	tree.write(".versions.commands.json", "invalid");
+	auto service = make_service(tree);
+	EXPECT_FALSE(service.handle(envelope(Commands::kCleanOldVersion, R"({"request_id":"clean-1"})")).has_value());
+	EXPECT_TRUE(std::filesystem::exists(fresh));
+}
+
+TEST(AgentServiceTest, RetriedDownloadFinishesInServiceHistoryAndTakesPrecedence)
+{
+	TemporaryTree tree;
+	auto store = std::make_shared<ContentStore>("abc", 3);
+	AgentOptions options;
+	options.version_root = tree.version_root();
+	const auto download = envelope(
+		Commands::kDownloadVersion,
+		R"({"request_id":"retry","release_id":"v1","artifacts":[{"install_path":"app","download_url":"https://s3.example/test","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]})");
+	AgentService first(options, store);
+	ASSERT_FALSE(first.handle(download).has_value());
+	ASSERT_EQ(store->attempts, 3);
+	options.service_root = tree.service_root();
+	AgentService resumed(options, store);
+	ASSERT_TRUE(resumed.handle(download).has_value());
+	ASSERT_EQ(tree.read("versions/v1/app"), "abc");
+	ASSERT_TRUE(resumed.handle(download).has_value());
+	EXPECT_EQ(store->attempts, 4);
+}
+
+TEST(AgentStorageTest, RefusesToBypassLegacyHistoryNextToAnAlias)
+{
+	TemporaryTree tree;
+	tree.make_version("fresh");
+	if (!TestSupport::create_test_link(tree.version_root(), tree.path("alias")))
+	{
+		GTEST_SKIP() << "this filesystem or account cannot create symbolic links";
+	}
+	tree.write(".alias.commands.json", "{}");
+	AgentStorage storage;
+	auto ready = storage.prepare(tree.path("alias") + "/", {});
+	ASSERT_FALSE(ready.has_value());
+	EXPECT_TRUE(ready.error().contains("legacy command history"));
+	EXPECT_EQ(tree.read(".alias.commands.json"), "{}");
+	EXPECT_EQ(tree.read("versions/fresh/app.exe"), "payload");
+}

@@ -1,5 +1,4 @@
 #include "AgentStorage.h"
-#include "CommandJournal.h"
 #include "DirectorySwap.h"
 #include "FileSync.h"
 #include "ReleasePath.h"
@@ -35,6 +34,47 @@ namespace YirangAgent
 			}
 
 			return std::unexpected(std::format("cannot resolve '{}': {}", path.string(), error.message()));
+		}
+
+		auto adjacent_history(const fs::path& cache) -> fs::path
+		{
+			auto name = fs::path(".");
+			name += cache.filename();
+			name += ".commands.json";
+			return cache.parent_path() / name;
+		}
+
+		auto check_legacy_history(const fs::path& root) -> std::expected<void, std::string>
+		{
+			auto cache = resolve(root);
+			if (!cache)
+			{
+				return std::unexpected(cache.error());
+			}
+			auto previous = root.lexically_normal();
+			if (previous.filename().empty())
+			{
+				previous = previous.parent_path();
+			}
+			const auto current = adjacent_history(*cache);
+			for (const auto& legacy : { root / "...commands.json", adjacent_history(previous) })
+			{
+				if (legacy == current)
+				{
+					continue;
+				}
+				std::error_code error;
+				const auto status = fs::symlink_status(legacy, error);
+				if (error && error != std::errc::no_such_file_or_directory)
+				{
+					return std::unexpected(error.message());
+				}
+				if (fs::is_regular_file(status) && !fs::equivalent(legacy, current, error))
+				{
+					return std::unexpected(std::format("preserve and migrate legacy command history '{}' before starting the agent", legacy.string()));
+				}
+			}
+			return {};
 		}
 
 		auto check_ancestors(const fs::path& path, const fs::path& forbidden, unsigned depth = 0) -> std::expected<void, std::string>
@@ -163,8 +203,17 @@ namespace YirangAgent
 				}
 			}
 		}
-		CommandJournal journal(service_root, version_root);
-		temporary.push_back(journal.path());
+		auto history = command_history_path(version_root, service_root);
+		if (!history)
+		{
+			return std::unexpected(history.error());
+		}
+		auto checked = check_legacy_history(version_root);
+		if (!checked)
+		{
+			return checked;
+		}
+		temporary.push_back(*history);
 		if (!service_root.empty())
 		{
 			temporary.push_back(fs::path(service_root) / "state.json");
@@ -235,5 +284,23 @@ namespace YirangAgent
 		}
 
 		return check_ancestors(version_root, *installed);
+	}
+
+	auto command_history_path(const std::string& version_root, const std::string& service_root) -> std::expected<fs::path, std::string>
+	{
+		if (!service_root.empty())
+		{
+			return fs::path(service_root) / "commands.json";
+		}
+		if (version_root.empty())
+		{
+			return std::unexpected("no storage for command history");
+		}
+		auto cache = resolve(version_root);
+		if (!cache)
+		{
+			return std::unexpected(cache.error());
+		}
+		return adjacent_history(*cache);
 	}
 }
