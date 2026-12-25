@@ -85,30 +85,6 @@ namespace
 		std::cout.flush();
 	}
 
-	auto positional_arguments(int32_t argc, char* argv[]) -> std::vector<std::string>
-	{
-		std::vector<std::string> positional;
-
-		for (int32_t index = 1; index < argc; ++index)
-		{
-			const std::string token(argv[index]);
-
-			if (token.rfind("--", 0) == 0)
-			{
-				if (token != "--help" && token != "--version" && index + 1 < argc && std::string(argv[index + 1]).rfind("--", 0) != 0)
-				{
-					++index;
-				}
-
-				continue;
-			}
-
-			positional.push_back(token);
-		}
-
-		return positional;
-	}
-
 	auto make_store_options(const Configurations& configurations) -> Artifact::StoreOptions
 	{
 		Artifact::StoreOptions options;
@@ -123,6 +99,12 @@ namespace
 
 auto main(int32_t argc, char* argv[]) -> int32_t
 {
+	const auto positional = positional_arguments(argc, argv);
+	if (!positional)
+	{
+		std::cerr << positional.error() << '\n';
+		return 1;
+	}
 	Configurations configurations(ArgumentParser(argc, argv));
 
 	if (configurations.show_version())
@@ -163,8 +145,7 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 	}
 
 	auto exit_code = 0;
-	const auto positional = positional_arguments(argc, argv);
-	if (positional.empty())
+	if (positional->empty())
 	{
 		diagnostic(LogTypes::Error, "no command given");
 		if (!json_output)
@@ -180,8 +161,8 @@ auto main(int32_t argc, char* argv[]) -> int32_t
 												   std::chrono::seconds(configurations.request_timeout_seconds()));
 		auto confirmation = std::make_shared<Confirmation>(configurations.confirm_token(), standard_input_is_interactive(), std::cin, std::cerr);
 		Commands commands(configurations, store, client, confirmation);
-		const std::vector<std::string> arguments(positional.begin() + 1, positional.end());
-		if (auto handled = commands.run(positional.front(), arguments); !handled)
+		const std::vector<std::string> arguments(positional->begin() + 1, positional->end());
+		if (auto handled = commands.run(positional->front(), arguments); !handled)
 		{
 			diagnostic(LogTypes::Error, handled.error());
 			exit_code = 1;

@@ -106,6 +106,9 @@ func TestCommandsUseTheExactKeysReadByTheAgent(t *testing.T) {
 		{models.CommandUpdateConfiguration, `{"Path":"app.json","values":{}}`},
 		{models.CommandUpdateConfiguration, `{"path":"app.json","VALUES":{}}`},
 		{models.CommandUpdateConfiguration, `{"path":"app.json","values":null,"VALUES":{}}`},
+		{models.CommandRestartService, `{"REQUEST_ID":"retry"}`},
+		{models.CommandRestartService, `{"request_id":"one","Request_ID":"two"}`},
+		{models.CommandRestartService, `{"request_id":"one","request_id":"two"}`},
 	} {
 		svc, publisher, _ := newService(t, fleet(1))
 		_, err := svc.Command(context.Background(), CommandRequest{Command: tc.command, Payload: json.RawMessage(tc.data)})

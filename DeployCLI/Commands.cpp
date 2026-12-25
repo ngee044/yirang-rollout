@@ -288,12 +288,15 @@ namespace DeployCli
 
 	auto Commands::deploy(const std::vector<std::string>& arguments) -> std::expected<void, std::string>
 	{
-		(void)arguments;
-
 		auto ready = configurations_.validate_for_deploy();
 		if (!ready)
 		{
 			return std::unexpected(ready.error());
+		}
+
+		if (!arguments.empty())
+		{
+			return std::unexpected("deploy does not accept positional arguments");
 		}
 
 		if (store_ == nullptr)

@@ -11,6 +11,8 @@
 
 namespace DeployCli
 {
+	auto positional_arguments(int32_t argc, const char* const argv[]) -> std::expected<std::vector<std::string>, std::string>;
+
 	class Configurations
 	{
 	public:

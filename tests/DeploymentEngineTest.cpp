@@ -1247,3 +1247,53 @@ TEST(DeploymentEngineTest, SameReleaseDetectsRemovedFilesButIgnoresRuntimeOutput
 	EXPECT_EQ(fixture.supervisor->started().size(), 2u);
 	EXPECT_FALSE(std::filesystem::exists(tree.path("service/releases/v1/app.json")));
 }
+
+TEST(DeploymentEngineTest, FailedAdoptedStopCannotConfirmAnotherRelease)
+{
+	for (const bool pending : { false, true })
+	{
+		TemporaryTree tree;
+		auto first = make_fixture(tree);
+		ASSERT_TRUE(first.engine->apply("v1", tree.stage("v1")).has_value());
+		ASSERT_TRUE(first.installer->install("v2", tree.stage("v2")).has_value());
+		ASSERT_TRUE(first.installer->activate("v2", pending, "second").has_value());
+
+		auto resumed = make_fixture(tree);
+		resumed.supervisor->already_running(1, 1001);
+		resumed.supervisor->fail_stop();
+		ASSERT_FALSE(resumed.engine->start_active().has_value());
+		EXPECT_FALSE(resumed.engine->running());
+		EXPECT_FALSE(resumed.engine->confirm_redelivery("v2", "second").has_value());
+		EXPECT_FALSE(resumed.engine->rollback_to("v2").has_value());
+		EXPECT_FALSE(resumed.engine->apply("v2", tree.stage("v2")).has_value());
+		EXPECT_EQ(resumed.installer->state()->pending_readiness, pending);
+		EXPECT_EQ(read_record(tree).at("release_id").as_string(), "v1");
+		EXPECT_TRUE(resumed.supervisor->started().empty());
+	}
+}
+
+TEST(DeploymentEngineTest, ReapplyingARecoveryIDCannotOverwriteItsWorkingFiles)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree, "app.exe", true);
+	auto cache = [&](const std::string& id, const std::string& contents)
+	{
+		const auto source = tree.stage(id);
+		const auto binary = tree.write("cache/" + id + "/app.exe", contents);
+		const auto digest = Release::ReleaseManifest::file_sha256(binary);
+		tree.write("cache/" + id + "/.yirang-checksums.json", boost::json::serialize(boost::json::object{ { "app.exe", digest.value() } }));
+		return source;
+	};
+	ASSERT_TRUE(fixture.engine->apply("v1", cache("v1", "original")).has_value());
+	ASSERT_TRUE(fixture.engine->apply("v2", cache("v2", "active")).has_value());
+	ASSERT_EQ(fixture.installer->state()->recovery, "v1");
+	const auto stopped = fixture.supervisor->stopped();
+	const auto result = fixture.engine->apply("v1", cache("v1", "untested"));
+	EXPECT_FALSE(result.has_value());
+	EXPECT_EQ(fixture.supervisor->stopped(), stopped);
+	EXPECT_EQ(tree.read("service/releases/v1/app.exe"), "original");
+	EXPECT_EQ(fixture.installer->state()->active, "v2");
+	ASSERT_TRUE(fixture.engine->apply("v1", cache("v1", "original")).has_value());
+	EXPECT_EQ(fixture.installer->state()->active, "v1");
+	EXPECT_EQ(fixture.installer->state()->recovery, "v2");
+}

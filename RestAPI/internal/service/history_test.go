@@ -180,8 +180,8 @@ func TestResultsVerifySenderBeforeStoringOrShowingReports(t *testing.T) {
 		{ID: "b", SenderID: "USER2", Body: second},
 		{ID: "c", SenderID: "USER2", Body: first},
 		{ID: "d", SenderID: "ROLE10:other", Body: first},
-		{ID: "e", Body: `{"device_id":"pc-000","sender_id":"ROLE1"}`},
-		{ID: "f", SenderID: "USER2", Body: `{"device_id":"unknown"}`},
+		{ID: "e", Body: `{"device_id":"pc-000","command":"current_status","success":true,"sender_id":"ROLE1"}`},
+		{ID: "f", SenderID: "USER2", Body: `{"device_id":"unknown","command":"current_status","success":true}`},
 	}
 	batch, err := svc.Results(context.Background())
 	if err != nil || batch.Count != 2 || batch.Skipped != 4 || len(rx.deleted) != 6 {

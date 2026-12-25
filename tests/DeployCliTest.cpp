@@ -890,3 +890,21 @@ TEST(RestClientTest, RejectsControlCharactersInAuthorizationHeaders)
 	ASSERT_FALSE(response.has_value());
 	EXPECT_NE(response.error().find("api_token"), std::string::npos);
 }
+
+TEST(DeployCliTest, RejectsAmbiguousOptionsBeforeChoosingCommandScope)
+{
+	const auto parse = [](const std::vector<const char*>& args) { return positional_arguments(static_cast<int32_t>(args.size()), args.data()); };
+	EXPECT_FALSE(parse({ "yirang", "command", "reboot_device", "--target-group", "kiosk", "--confirm", "reboot_device" }).has_value());
+	EXPECT_FALSE(parse({ "yirang", "results", "--view", "history" }).has_value());
+	EXPECT_FALSE(parse({ "yirang", "command", "current_status", "--target_group" }).has_value());
+	EXPECT_FALSE(parse({ "yirang", "command", "current_status", "--target_group", "--output_format", "json" }).has_value());
+	EXPECT_FALSE(parse({ "yirang", "deploy", "--target_group", "kiosk", "--target_group", "" }).has_value());
+	const auto parsed = parse({ "yirang", "--config_path", "cli.json", "command", "current_status", "--target_group", "kiosk" });
+	ASSERT_TRUE(parsed.has_value());
+	EXPECT_EQ(*parsed, (std::vector<std::string>{ "command", "current_status" }));
+	auto config = make_configurations({ "--control_plane_url", "http://127.0.0.1:1", "--upload_file_list", "app", "--s3_bucket", "test" });
+	Commands commands(*config, nullptr, unreachable_client());
+	const auto invalid = commands.run("deploy", { "kiosk" });
+	ASSERT_FALSE(invalid.has_value());
+	EXPECT_NE(invalid.error().find("positional arguments"), std::string::npos);
+}

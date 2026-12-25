@@ -103,6 +103,36 @@ func (s *Service) Deploy(ctx context.Context, request DeployRequest) (*PublishRe
 
 type commandFields map[string]json.RawMessage
 
+func parseCommandFields(payload json.RawMessage) (commandFields, error) {
+	fields := make(commandFields)
+	if len(payload) == 0 {
+		return fields, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') || !json.Valid(payload) {
+		return nil, apierr.BadRequest("payload must be a JSON object")
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		name, ok := token.(string)
+		if err != nil || !ok {
+			return nil, apierr.BadRequest("invalid payload field")
+		}
+		if strings.EqualFold(name, "request_id") && name != "request_id" {
+			return nil, apierr.BadRequest("payload.request_id must be lowercase")
+		}
+		if _, exists := fields[name]; exists {
+			return nil, apierr.BadRequest("duplicate payload field %q", name)
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, apierr.BadRequest("invalid payload field %q", name)
+		}
+		fields[name] = value
+	}
+	return fields, nil
+}
+
 func downloadPayload(releaseID string, artifacts []models.Artifact) (commandFields, error) {
 	if len(artifacts) == 0 {
 		return nil, apierr.BadRequest("artifacts must not be empty")
@@ -163,13 +193,9 @@ func (s *Service) Command(ctx context.Context, request CommandRequest) (*Publish
 		return nil, apierr.Unsupported(request.Command)
 	}
 
-	payload := request.Payload
-	if len(payload) == 0 {
-		payload = json.RawMessage(`{}`)
-	}
-	var fields commandFields
-	if err := json.Unmarshal(payload, &fields); err != nil || fields == nil {
-		return nil, apierr.BadRequest("payload must be a JSON object")
+	fields, err := parseCommandFields(request.Payload)
+	if err != nil {
+		return nil, err
 	}
 	var requestID RequestID
 	if rawID, ok := fields["request_id"]; ok {

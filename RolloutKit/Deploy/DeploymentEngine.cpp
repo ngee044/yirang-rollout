@@ -190,11 +190,27 @@ namespace Deploy
 					return std::unexpected(program.error());
 				}
 			}
-			service_.on_stage("install", release_id);
-			auto staged = replacing_active ? installer_->stage(release_id, *source) : installer_->install(release_id, *source);
-			if (!staged)
+			const bool needed_for_recovery = before->recovery == release_id || (before->pending_readiness && !before->restoring && before->previous == release_id);
+			if (!replacing_active && needed_for_recovery)
 			{
-				return staged;
+				auto unchanged = installer_->matches_download(release_id, *source);
+				if (!unchanged)
+				{
+					return std::unexpected(unchanged.error());
+				}
+				if (!installed || !*unchanged)
+				{
+					return std::unexpected(std::format("cannot overwrite recovery release '{}', use a new release_id", release_id));
+				}
+			}
+			else
+			{
+				service_.on_stage("install", release_id);
+				auto staged = replacing_active ? installer_->stage(release_id, *source) : installer_->install(release_id, *source);
+				if (!staged)
+				{
+					return staged;
+				}
 			}
 		}
 		else if (!installed)
@@ -409,6 +425,7 @@ namespace Deploy
 		auto stopped = stop();
 		if (!stopped)
 		{
+			handle_.reset();
 			return std::unexpected(std::format("cannot stop the adopted instance of '{}': {}", recorded.value().release_id, stopped.error()));
 		}
 

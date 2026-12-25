@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <format>
+#include <set>
+#include <string_view>
 
 using namespace Utilities;
 
@@ -366,5 +368,41 @@ namespace DeployCli
 		{
 			output_format_ = "table";
 		}
+	}
+
+	auto positional_arguments(int32_t argc, const char* const argv[]) -> std::expected<std::vector<std::string>, std::string>
+	{
+		constexpr std::string_view options[]
+			= { "--config_path",	"--control_plane_url", "--api_token",	"--request_timeout_seconds", "--output_format", "--upload_file_list",  "--target_group",
+				"--s3_bucket",		"--s3_region",		   "--s3_endpoint", "--allow_insecure_tls",		 "--log_root_path", "--write_console_log", "--write_file_log",
+				"--write_interval", "--config_values",	   "--confirm" };
+		std::set<std::string_view> seen;
+		std::vector<std::string> positional;
+		for (int32_t index = 1; index < argc; ++index)
+		{
+			const std::string_view token(argv[index]);
+			if (!token.starts_with("--"))
+			{
+				positional.emplace_back(token);
+				continue;
+			}
+			if (token == "--help" || token == "--version")
+			{
+				continue;
+			}
+			if (std::ranges::find(options, token) == std::end(options))
+			{
+				return std::unexpected(std::format("unknown option '{}'", token));
+			}
+			if (!seen.insert(token).second)
+			{
+				return std::unexpected(std::format("duplicate option '{}'", token));
+			}
+			if (++index >= argc || std::string_view(argv[index]).starts_with("--"))
+			{
+				return std::unexpected(std::format("option '{}' requires a value", token));
+			}
+		}
+		return positional;
 	}
 }

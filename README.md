@@ -95,6 +95,8 @@ export BIND_ADDRESS=127.0.0.1
 
 CLI는 [설정 예시](DeployCLI/yirang_deploy_configurations.sample.json)를 로컬 파일로 복사해 사용합니다. `s3_bucket`, `s3_region`, `target_group`, 업로드할 파일 경로를 채웁니다. `control_plane_url`은 로컬 REST API의 주소입니다. `target_group`을 비우면 등록된 모든 기기에 발행됩니다.
 
+명령행 그룹 옵션은 `--target_group kiosk`처럼 밑줄로 씁니다. 등록되지 않은 옵션, 값이 빠진 옵션, 값을 여러 번 지정한 옵션은 발행 전에 거부합니다. 이력은 `yirang results history`로 조회합니다.
+
 ```bash
 mkdir -p "$HOME/.config/yirang"
 cp -n DeployCLI/yirang_deploy_configurations.sample.json "$HOME/.config/yirang/cli.json"
@@ -182,6 +184,7 @@ printf '%s\n' "$publication" | jq '.data | {release_id,request_id,targeted,publi
 | 설치 파일·해시 불일치 | 기존 서비스를 유지하고 캐시를 다시 내려받습니다. `.yirang-checksums.json`은 Agent가 관리합니다. 수동으로 변경하지 마십시오. |
 | 서비스가 준비되지 않음 | 결과의 `detail`과 기기 로그에서 실패 단계와 복구 성공 여부를 확인합니다. 최초 배포라면 실행 파일·인자·준비 확인 설정을 수정한 뒤 새 요청으로 재시도합니다. |
 | 이전 설치본이 정리됨 | 해당 릴리스를 `download_version`으로 다시 받고 성공 확인 후 `apply_version`을 요청합니다. |
+| 복구용 설치본과 새 캐시의 내용이 다름 | 자동 복구에 쓰는 설치본을 보존하기 위해 교체를 거부합니다. 보관한 설치본으로 돌아가려면 `rollback_version`을, 변경한 파일을 배포하려면 새 릴리스 ID를 사용하십시오. |
 | 명령이 중복 전달됨 | 상태 변경 요청의 ID와 내용을 15일간 대조합니다. 같은 ID로 다른 내용을 보내지 마십시오. 실행 여부가 불확실한 재부팅·정리는 기기 상태를 먼저 확인합니다. |
 | 결과 누락 | 등록한 이름과 기기 ID, 발신자 ID, 결과 큐, 보관 기간과 API의 이력 파일 쓰기 권한을 확인합니다. 결과 보고 전송 실패만으로 명령을 다시 실행하지 않습니다. |
 | DLQ에 메시지가 쌓임 | 원본 큐·기기 로그·요청 ID·실패 사유를 대조합니다. 만료 URL은 다시 발급하고, 복구가 확인된 메시지만 [재처리 절차](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-configure-dead-letter-queue-redrive.html)에 따라 처리합니다. |
@@ -249,8 +252,8 @@ Windows 서비스는 대화형 데스크톱을 제공하지 않습니다. 서비
 
 - 새 배포 메시지에는 파일별 `download_url`이 필요합니다. 기존 발행자의 메시지를 정리하고 CLI·API·Agent를 함께 갱신하십시오. 오래된 캐시는 새 CLI로 다시 다운로드합니다. 큐에 보관되는 서명 URL은 만료 전까지 비밀 정보로 다루십시오.
 - [검증 워크플로](.github/workflows/verify.yml)에는 Linux와 Windows의 빌드·시험, Go 레이스 검사, Linux 호환 스택 배포, 패키지 생성·설치 검증이 등록돼 있습니다.
-- 현 작업 트리는 macOS arm64와 Ubuntu 24.04 x86_64에서 통합 266건 및 배포 시나리오 19건을 각각 통과했습니다. Ubuntu 24.04의 DEB와 Fedora 44의 RPM은 각각 별도 가상 머신에서 설치, 서비스 재시작, 재설치, 재부팅 후 자동 시작, 제거 후 설정 보존을 확인했습니다. Ubuntu에서는 첫 적용 도중 전원을 차단한 뒤 같은 디스크에서 복구해 원래 요청의 성공 보고를 확인했습니다.
-- Windows x64는 교차 빌드와 Wine에서 255건 중 245건 통과, 권한·링크 관련 10건을 건너뛰었습니다. Windows용 CLI·API와 MSI로 설치한 Agent를 함께 실행해 배포·설정·재시작·재적용·제거를 Wine에서 확인했습니다. 네이티브 Windows, 실제 AWS IAM·TLS, 물리 기기의 재부팅, 원격 GitHub Actions 실행은 별도 검증 대상입니다.
+- macOS arm64와 Ubuntu 24.04 x86_64에서 로컬 통합 시험 및 배포 시나리오를 검증했습니다. Ubuntu 24.04의 DEB와 Fedora 44의 RPM은 각각 별도 가상 머신에서 설치, 서비스 재시작, 재설치, 재부팅 후 자동 시작, 제거 후 설정 보존을 확인했습니다. Ubuntu에서는 첫 적용 도중 전원을 차단한 뒤 같은 디스크에서 복구해 원래 요청의 성공 보고를 확인했습니다.
+- Windows용 CLI·API와 MSI로 설치한 Agent를 함께 실행해 배포·설정·재시작·재적용·제거를 Wine에서 확인했습니다. 네이티브 MSVC 빌드, Windows 서비스와 설치 권한은 [커밋별 CI 결과](https://github.com/ngee044/yirang-rollout/actions/workflows/verify.yml)에서 확인하십시오. 실제 AWS IAM·TLS와 물리 기기 재부팅은 별도 검증 대상입니다.
 
 공통 C++ 모듈은 [RolloutKit](RolloutKit), 통합 시험과 샘플 프로그램은 [tests/e2e](tests/e2e)에 있습니다.
 

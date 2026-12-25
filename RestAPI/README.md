@@ -113,7 +113,7 @@ curl -fsS -H 'Content-Type: application/json' \
 
 파괴적 명령의 대화형 확인은 CLI에서 수행합니다. API를 직접 호출하면 별도 확인 없이 발행되므로 대상과 명령을 확인하십시오.
 
-`request_id`는 배포 요청에서는 최상위, 명령 요청에서는 `payload`에 넣습니다. 생략 시 상태 변경 명령에 서버가 생성합니다. 직접 지정하면 ASCII 영문·숫자·밑줄·하이픈 1~96자여야 합니다. 전송 결과가 불확실한 요청을 다시 보낼 때는 같은 ID와 같은 본문을 사용하십시오. 새 서명 URL이나 변경한 값에는 새 ID가 필요합니다. Agent가 상태 변경 요청의 결과와 지문을 15일 보관합니다. `current_status`는 매번 새 상태를 읽습니다.
+`request_id`는 배포 요청에서는 최상위, 명령 요청에서는 `payload`에 넣습니다. 명령의 `payload` 안에서는 `request_id`를 소문자로 한 번만 지정합니다. 생략 시 상태 변경 명령에 서버가 생성합니다. 직접 지정하면 ASCII 영문·숫자·밑줄·하이픈 1~96자여야 합니다. 전송 결과가 불확실한 요청을 재시도할 때만 같은 ID와 같은 본문을 사용하십시오. Agent의 중복 방지는 최초 처리부터 15일간 유효하고, `latest`는 120일간 수집한 이력에서 중복을 구분합니다. 15일이 지난 뒤에도 새 작업, 새 서명 URL, 변경한 값에는 항상 새 ID를 사용하십시오. `current_status`는 매번 새 상태를 읽습니다.
 
 발행에 성공하면 `success: true`와 `data`가 반환됩니다. `data`에는 `command`, `targeted`, `published`, `deliveries`가 들어갑니다. 요청 ID가 있으면 `request_id`, 배포 요청이면 `release_id`도 포함됩니다. 대상별로 `queue`, `queue_url`과 성공 시 `message_id`, 실패 시 `error`가 있습니다. **하나 이상의 큐가 받으면 202입니다.** 부분 실패는 `published < targeted`로 판정하고 각 기기의 최종 성공 여부는 결과 큐에서 확인하십시오.
 
