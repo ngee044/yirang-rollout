@@ -175,6 +175,11 @@ namespace Deploy
 			}
 		}
 
+		if (before->replacing_active)
+		{
+			return std::unexpected(std::format("replacement of '{}' is awaiting readiness, retry it or restart the agent before switching releases", before->active));
+		}
+
 		if (source)
 		{
 			if (!std::filesystem::is_directory(*source, error))

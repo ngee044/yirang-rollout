@@ -392,7 +392,7 @@ namespace DeployCli
 			}
 			if (std::ranges::find(options, token) == std::end(options))
 			{
-				return std::unexpected(std::format("unknown option '{}'", token));
+				return std::unexpected(std::format("unknown option at argument {}, see --help and pass option values separately", index));
 			}
 			if (!seen.insert(token).second)
 			{

@@ -899,6 +899,12 @@ TEST(DeployCliTest, RejectsAmbiguousOptionsBeforeChoosingCommandScope)
 	EXPECT_FALSE(parse({ "yirang", "command", "current_status", "--target_group" }).has_value());
 	EXPECT_FALSE(parse({ "yirang", "command", "current_status", "--target_group", "--output_format", "json" }).has_value());
 	EXPECT_FALSE(parse({ "yirang", "deploy", "--target_group", "kiosk", "--target_group", "" }).has_value());
+	for (const auto* option : { "--api_token=private-value", "--config_values=private-value" })
+	{
+		const auto rejected = parse({ "yirang", "command", "current_status", option });
+		ASSERT_FALSE(rejected.has_value());
+		EXPECT_EQ(rejected.error().find("private-value"), std::string::npos);
+	}
 	const auto parsed = parse({ "yirang", "--config_path", "cli.json", "command", "current_status", "--target_group", "kiosk" });
 	ASSERT_TRUE(parsed.has_value());
 	EXPECT_EQ(*parsed, (std::vector<std::string>{ "command", "current_status" }));

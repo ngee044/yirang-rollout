@@ -1297,3 +1297,61 @@ TEST(DeploymentEngineTest, ReapplyingARecoveryIDCannotOverwriteItsWorkingFiles)
 	EXPECT_EQ(fixture.installer->state()->active, "v1");
 	EXPECT_EQ(fixture.installer->state()->recovery, "v2");
 }
+
+TEST(DeploymentEngineTest, PendingReplacementPreservesTheOriginalUntilReadinessIsCommitted)
+{
+	for (const bool exited : { true, false })
+	{
+		TemporaryTree tree;
+		const auto blocked = tree.path("service/state.json.tmp");
+		bool replacing = false;
+		ServiceSpec service;
+		service.on_stage = [&](std::string_view stage, const std::string&)
+		{
+			if (replacing && stage == "launch")
+			{
+				EXPECT_TRUE(std::filesystem::create_directory(blocked));
+			}
+		};
+		auto fixture = make_fixture(tree, "app.exe", false, service);
+		const auto source = tree.stage("v1");
+		ASSERT_TRUE(fixture.engine->apply("v1", source).has_value());
+		ASSERT_TRUE(fixture.engine->stop().has_value());
+		tree.write("service/releases/v1/app.exe", "original");
+		replacing = true;
+		ASSERT_FALSE(fixture.engine->apply("v1", source, "replacement").has_value());
+		ASSERT_TRUE(fixture.installer->state()->replacing_active);
+		replacing = false;
+		ASSERT_TRUE(std::filesystem::remove(blocked));
+		const auto stopped = fixture.supervisor->stopped();
+		if (exited)
+		{
+			fixture.supervisor->terminate_current();
+			EXPECT_FALSE(fixture.engine->rollback_to("v1").has_value());
+		}
+		else
+		{
+			EXPECT_FALSE(fixture.engine->apply("v2", tree.stage("v2")).has_value());
+			EXPECT_FALSE(std::filesystem::exists(tree.path("service/releases/v2")));
+		}
+		EXPECT_EQ(fixture.supervisor->stopped(), stopped);
+		ASSERT_TRUE(fixture.installer->state()->replacing_active);
+		ASSERT_TRUE(fixture.installer->recover_interrupted().has_value());
+		EXPECT_EQ(tree.read("service/releases/.retired-v1/app.exe"), "original");
+		if (exited)
+		{
+			auto recovered = make_fixture(tree);
+			recovered.supervisor->fail_next_start();
+			EXPECT_FALSE(recovered.engine->start_active().has_value());
+			EXPECT_TRUE(recovered.engine->running());
+			EXPECT_EQ(tree.read("service/releases/v1/app.exe"), "original");
+		}
+		else
+		{
+			EXPECT_TRUE(fixture.engine->apply("v1", source).has_value());
+			EXPECT_TRUE(fixture.engine->apply("v2", tree.stage("v2")).has_value());
+			EXPECT_EQ(fixture.installer->state()->recovery, "v1");
+		}
+		EXPECT_FALSE(fixture.installer->state()->replacing_active);
+	}
+}
