@@ -26,4 +26,5 @@ namespace YirangAgent
 	};
 
 	auto validate_storage_paths(const std::string& version_root, const std::string& service_root) -> std::expected<void, std::string>;
+	auto command_history_path(const std::string& version_root, const std::string& service_root) -> std::expected<std::filesystem::path, std::string>;
 }

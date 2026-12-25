@@ -1,5 +1,6 @@
 #include "CommandJournal.h"
 
+#include "AgentStorage.h"
 #include "CommandNames.h"
 #include "JsonFile.h"
 #include "ReleaseManifest.h"
@@ -7,75 +8,95 @@
 #include <boost/json.hpp>
 
 #include <chrono>
+#include <ctime>
 #include <format>
 #include <vector>
 
 namespace YirangAgent
 {
-	CommandJournal::CommandJournal(const std::string& service_root, const std::string& version_root)
+	namespace
 	{
-		if (!service_root.empty())
+		auto read_history(const std::filesystem::path& path, std::time_t oldest) -> std::expected<boost::json::object, std::string>
 		{
-			path_ = std::filesystem::path(service_root) / "commands.json";
-		}
-		else if (!version_root.empty())
-		{
-			auto cache = std::filesystem::path(version_root).lexically_normal();
-			if (cache.filename().empty())
+			std::error_code error;
+			const auto status = std::filesystem::symlink_status(path, error);
+			if (error == std::errc::no_such_file_or_directory || (!error && !std::filesystem::exists(status)))
 			{
-				cache = cache.parent_path();
+				return boost::json::object{};
 			}
-			path_ = cache.parent_path() / ("." + cache.filename().string() + ".commands.json");
-		}
-	}
-
-	auto CommandJournal::begin(const std::string& id, const std::string& command, const std::string& payload) -> std::expected<std::optional<Receipt>, std::string>
-	{
-		if (path_.empty())
-		{
-			return std::unexpected("no storage for command history");
-		}
-		std::error_code error;
-		if (!path_.parent_path().empty())
-		{
-			std::filesystem::create_directories(path_.parent_path(), error);
 			if (error)
 			{
-				return std::unexpected(std::format("cannot create command history directory: {}", error.message()));
+				return std::unexpected(error.message());
 			}
-		}
-		if (std::filesystem::exists(path_, error))
-		{
-			auto history = Storage::read_json_object(path_);
+			auto history = Storage::read_json_object(path);
 			if (!history)
 			{
 				return std::unexpected(history.error().message);
 			}
-			entries_ = std::move(*history);
+			std::vector<std::string> expired;
+			for (const auto& [key, value] : *history)
+			{
+				const auto* time = value.is_object() ? value.as_object().if_contains("at") : nullptr;
+				if (time == nullptr || !time->is_int64())
+				{
+					return std::unexpected("corrupt command history timestamp");
+				}
+				if (time->as_int64() < oldest)
+				{
+					expired.emplace_back(key);
+				}
+			}
+			for (const auto& key : expired)
+			{
+				history->erase(key);
+			}
+
+			return std::move(*history);
 		}
-		else if (error)
+	}
+
+	CommandJournal::CommandJournal(const std::string& service_root, const std::string& version_root)
+		: path_(command_history_path(version_root, service_root)), fallback_version_root_(service_root.empty() ? "" : version_root)
+	{
+	}
+
+	auto CommandJournal::begin(const std::string& id, const std::string& command, const std::string& payload) -> std::expected<std::optional<Receipt>, std::string>
+	{
+		if (!path_)
 		{
-			return std::unexpected(error.message());
+			return std::unexpected(path_.error());
+		}
+		std::error_code error;
+		std::filesystem::create_directories(path_->parent_path(), error);
+		if (error)
+		{
+			return std::unexpected(std::format("cannot create command history directory: {}", error.message()));
 		}
 
 		const auto now = std::chrono::system_clock::now();
 		const auto oldest = std::chrono::system_clock::to_time_t(now - std::chrono::days(15));
-		std::vector<std::string> expired;
-		for (const auto& [key, value] : entries_)
+		auto history = read_history(*path_, oldest);
+		if (!history)
 		{
-			const auto* time = value.is_object() ? value.as_object().if_contains("at") : nullptr;
-			if (time == nullptr || !time->is_int64())
-			{
-				return std::unexpected("corrupt command history timestamp");
-			}
-			if (time->as_int64() < oldest)
-			{
-				expired.emplace_back(key);
-			}
+			return std::unexpected(history.error());
 		}
-		for (const auto& key : expired)
+		entries_ = std::move(*history);
+		if (!fallback_version_root_.empty() && !entries_.contains(id))
 		{
-			entries_.erase(key);
+			auto fallback = command_history_path(fallback_version_root_, {});
+			if (!fallback)
+			{
+				return std::unexpected(fallback.error());
+			}
+			auto earlier = read_history(*fallback, oldest);
+			if (!earlier)
+			{
+				return std::unexpected(earlier.error());
+			}
+			if (auto* entry = earlier->if_contains(id))
+			{
+				entries_[id] = std::move(*entry);
+			}
 		}
 
 		auto fingerprint = Release::ReleaseManifest::text_sha256(command + "\n" + payload);
@@ -105,7 +126,7 @@ namespace YirangAgent
 		}
 
 		entries_[id] = boost::json::object{ { "at", static_cast<int64_t>(std::chrono::system_clock::to_time_t(now)) }, { "fingerprint", *fingerprint } };
-		auto saved = Storage::write_json_object(path_, entries_);
+		auto saved = Storage::write_json_object(*path_, entries_);
 		if (!saved)
 		{
 			return std::unexpected(saved.error());
@@ -118,6 +139,6 @@ namespace YirangAgent
 		auto& entry = entries_.at(id).as_object();
 		entry["success"] = success;
 		entry["detail"] = detail;
-		return Storage::write_json_object(path_, entries_);
+		return Storage::write_json_object(*path_, entries_);
 	}
 }

@@ -19,12 +19,12 @@ namespace YirangAgent
 	{
 	public:
 		CommandJournal(const std::string& service_root, const std::string& version_root);
-		auto path(void) const -> const std::filesystem::path& { return path_; }
 		auto begin(const std::string& id, const std::string& command, const std::string& payload) -> std::expected<std::optional<Receipt>, std::string>;
 		auto finish(const std::string& id, bool success, const std::string& detail) -> std::expected<void, std::string>;
 
 	private:
-		std::filesystem::path path_;
+		std::expected<std::filesystem::path, std::string> path_;
+		std::string fallback_version_root_;
 		boost::json::object entries_;
 	};
 }
