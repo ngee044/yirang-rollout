@@ -360,6 +360,24 @@ check() {
 	return 1
 }
 
+check_marker() {
+	local file="$WORK_DIR/devices/$1/marker" pid="$2" version observed label deadline=$((SECONDS + 10))
+	[[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] || return 1
+	while [ "$SECONDS" -lt "$deadline" ] && kill -0 "$pid" 2>/dev/null; do
+		if [ -s "$file" ] && read -r version observed label < "$file" && [ "$observed" = "$pid" ]; then
+			check "$1 서비스와 runtime.json의 PID 일치" "$(runtime_pid "$1")" "$pid" || return 1
+			check "$1 서비스 버전" "$version" "$3" || return 1
+			if [ "$#" -eq 4 ]; then
+				check "$1 서비스 설정" "$label" "$4" || return 1
+			fi
+			return 0
+		fi
+		sleep 0.1
+	done
+	echo "[run_scenarios.sh]   FAIL $1 서비스 PID $pid 의 표시 파일을 확인하지 못했습니다." >&2
+	return 1
+}
+
 check_contains() {
 	local label="$1" haystack="$2" needle="$3"
 	case "$haystack" in
@@ -600,8 +618,7 @@ scenario_01() {
 
 	check "state.json active 가 배포한 릴리스" "$(state_field pc-001 active)" "$V1_ID" || return 1
 	check "runtime.json 의 pid 가 살아 있음" "$(alive "$V1_PID")" "alive" || return 1
-	check "기동한 프로세스가 v1" "$(marker_of pc-001 | cut -d' ' -f1)" "v1" || return 1
-	check "marker 의 pid 가 runtime.json 과 일치" "$(marker_of pc-001 | cut -d' ' -f2)" "$V1_PID" || return 1
+	check_marker pc-001 "$V1_PID" v1 || return 1
 	check "그룹이 다른 pc-002 에는 apply 가 가지 않음" "$(matched ".device_id==\"pc-002\" and .command==\"apply_version\"" && echo delivered || echo absent)" "absent" || return 1
 	check "pc-002 에는 활성 릴리스가 없음" "$(state_field pc-002 active)" "" || return 1
 }
@@ -626,12 +643,12 @@ scenario_09() {
 	check_differs "pid 가 교체됨" "$V2_PID" "$V1_PID" || return 1
 	check "이전 프로세스는 종료됨" "$(alive "$V1_PID")" "dead" || return 1
 	check "새 프로세스가 살아 있음" "$(alive "$V2_PID")" "alive" || return 1
-	check "기동한 프로세스가 v2" "$(marker_of pc-001 | cut -d' ' -f1)" "v2" || return 1
-	check "marker 의 pid 가 새 pid" "$(marker_of pc-001 | cut -d' ' -f2)" "$V2_PID" || return 1
+	check_marker pc-001 "$V2_PID" v2 || return 1
 }
 
 scenario_02() {
 	note "TC-E2E-02 자동 롤백 — 즉시 종료하는 릴리스 적용 시 이전 버전으로 복귀"
+	local before detail rolled_pid
 
 	sleep 2
 	VBAD_ID="$(deploy_release "$SCRIPT_DIR/releases/vbad" kiosk)" || return 1
@@ -640,10 +657,11 @@ scenario_02() {
 	check_differs "release_id 가 v2 와 다름" "$VBAD_ID" "$V2_ID" || return 1
 
 	wait_for_report ".device_id==\"pc-001\" and .command==\"download_version\" and .success==true and (.detail|contains(\"$VBAD_ID\"))" "pc-001 download_version($VBAD_ID)" || return 1
+	before="$(runtime_pid pc-001)"
+	check_marker pc-001 "$before" v2 || return 1
 	send_command apply_version "$VBAD_ID" kiosk || return 1
 	wait_for_report ".device_id==\"pc-001\" and .command==\"apply_version\" and .success==false and (.detail|contains(\"$VBAD_ID\"))" "pc-001 apply_version($VBAD_ID) 실패 보고" || return 1
 
-	local detail rolled_pid
 	detail="$(report_detail ".device_id==\"pc-001\" and .command==\"apply_version\" and .success==false and (.detail|contains(\"$VBAD_ID\"))")"
 	rolled_pid="$(runtime_pid pc-001)"
 
@@ -652,9 +670,9 @@ scenario_02() {
 	check "state.json active 가 v2 로 복귀" "$(state_field pc-001 active)" "$V2_ID" || return 1
 	check "state.json previous 가 실패한 릴리스" "$(state_field pc-001 previous)" "$VBAD_ID" || return 1
 	check "롤백 후 pid 가 살아 있음" "$(alive "$rolled_pid")" "alive" || return 1
-	check_differs "롤백으로 프로세스가 재기동됨" "$rolled_pid" "$V2_PID" || return 1
-	check "재기동한 프로세스가 v2" "$(marker_of pc-001 | cut -d' ' -f1)" "v2" || return 1
-	check "marker 의 pid 가 재기동한 pid" "$(marker_of pc-001 | cut -d' ' -f2)" "$rolled_pid" || return 1
+	check_differs "롤백으로 프로세스가 재기동됨" "$rolled_pid" "$before" || return 1
+	check "롤백 전 프로세스는 종료됨" "$(alive "$before")" "dead" || return 1
+	check_marker pc-001 "$rolled_pid" v2 || return 1
 }
 
 scenario_17() {
@@ -668,7 +686,7 @@ scenario_17() {
 	after="$(runtime_pid pc-001)"
 	check "직전 릴리스 복구" "$(state_field pc-001 active)" "$V2_ID" || return 1
 	check_differs "서비스 재기동" "$after" "$before" || return 1
-	check "새 PID와 실제 서비스 일치" "$(marker_of pc-001 | cut -d' ' -f2)" "$after" || return 1
+	check_marker pc-001 "$after" v2 || return 1
 	check "복구 후 서비스 정상" "$(alive "$after")" "alive" || return 1
 }
 
@@ -715,8 +733,7 @@ scenario_10() {
 	check_differs "pid 가 교체됨" "$after" "$before" || return 1
 	check "이전 프로세스는 종료됨" "$(alive "$before")" "dead" || return 1
 	check "롤백된 프로세스가 살아 있음" "$(alive "$after")" "alive" || return 1
-	check "기동한 프로세스가 v1" "$(marker_of pc-001 | cut -d' ' -f1)" "v1" || return 1
-	check "marker 의 pid 가 새 pid" "$(marker_of pc-001 | cut -d' ' -f2)" "$after" || return 1
+	check_marker pc-001 "$after" v1 || return 1
 }
 
 scenario_14() {
@@ -725,12 +742,12 @@ scenario_14() {
 	local before after
 	before="$(runtime_pid pc-001)"
 
-	check "적용 전 라벨" "$(marker_of pc-001 | cut -d' ' -f3)" "initial" || return 1
+	check_marker pc-001 "$before" v1 initial || return 1
 
 	send_command update_configuration app.json kiosk --config_values '{"label":"updated"}' || return 1
 	wait_for_report ".device_id==\"pc-001\" and .command==\"update_configuration\" and .success==true and .request_id==\"$LAST_REQUEST_ID\"" "pc-001 update_configuration" || return 1
 
-	check "갱신만으로는 아직 구 라벨 (다음 기동 시 적용)" "$(marker_of pc-001 | cut -d' ' -f3)" "initial" || return 1
+	check_marker pc-001 "$before" v1 initial || return 1
 	check "갱신이 프로세스를 건드리지 않음" "$(runtime_pid pc-001)" "$before" || return 1
 
 	send_command restart_service "" kiosk || return 1
@@ -741,27 +758,27 @@ scenario_14() {
 	check_differs "재시작으로 pid 가 교체됨" "$after" "$before" || return 1
 	check "이전 프로세스는 종료됨" "$(alive "$before")" "dead" || return 1
 	check "재시작한 프로세스가 살아 있음" "$(alive "$after")" "alive" || return 1
-	check "릴리스는 그대로 v1" "$(marker_of pc-001 | cut -d' ' -f1)" "v1" || return 1
 	check "state.json active 도 그대로" "$(state_field pc-001 active)" "$V1_ID" || return 1
-	check "갱신한 설정이 서비스에 반영됨" "$(marker_of pc-001 | cut -d' ' -f3)" "updated" || return 1
+	check_marker pc-001 "$after" v1 updated || return 1
 }
 
 scenario_19() {
 	note "TC-E2E-19 설치 직전 캐시 손상 거부, 재다운로드 후 같은 버전의 설정 복원"
-	local before root
+	local before after root
 	root="$WORK_DIR/devices/pc-001"
 	before="$(runtime_pid pc-001)"
 	printf 'broken\n' > "$root/versions/$V1_ID/app.json" || return 1
 	send_command apply_version "$V1_ID" kiosk || return 1
 	wait_for_report ".device_id==\"pc-001\" and .request_id==\"$LAST_REQUEST_ID\" and .success==false and (.detail|contains(\"changed file\"))" "변경된 다운로드 거부" || return 1
 	check "검증 실패 시 기존 프로세스 유지" "$(runtime_pid pc-001)" "$before" || return 1
-	check "기존 설정 보존" "$(marker_of pc-001 | cut -d' ' -f3)" "updated" || return 1
+	check_marker pc-001 "$before" v1 updated || return 1
 	send_command download_version "$V1_ID" kiosk || return 1
 	wait_for_report ".device_id==\"pc-001\" and .request_id==\"$LAST_REQUEST_ID\" and .success==true" "정상 파일 재다운로드" || return 1
 	send_command apply_version "$V1_ID" kiosk || return 1
 	wait_for_report ".device_id==\"pc-001\" and .request_id==\"$LAST_REQUEST_ID\" and .success==true" "같은 릴리스의 설치본 복원" || return 1
-	check_differs "수정된 설정 복원 후 재기동" "$(runtime_pid pc-001)" "$before" || return 1
-	check "원본 설정이 서비스에 반영됨" "$(marker_of pc-001 | cut -d' ' -f3)" "initial" || return 1
+	after="$(runtime_pid pc-001)"
+	check_differs "수정된 설정 복원 후 재기동" "$after" "$before" || return 1
+	check_marker pc-001 "$after" v1 initial || return 1
 	jq -se 'length==2 and .[0]==.[1] and (.[0] | keys)==["app.json","app.sh"]' \
 		"$root/versions/$V1_ID/.yirang-checksums.json" "$root/service/releases/$V1_ID/.yirang-checksums.json" >/dev/null || return 1
 }
