@@ -532,21 +532,26 @@ TEST(DeployCliTest, DeployNamesTheUploadedReleaseWhenItsRequestFails)
 {
 	TemporaryTree tree;
 	const auto file = tree.write("app.exe", "binary");
-	PublicationServer server(R"({"success":false,"error":{"code":"PUBLISH_FAILED","message":"no queue confirmed the command"}})", "502 Bad Gateway");
-	for (const auto& [url, reason] : std::map<std::string, std::string>{ { server.url(), "502 PUBLISH_FAILED" }, { "http://127.0.0.1:1", "cannot reach" } })
+	for (const std::string group : { "", "kiosk" })
 	{
-		auto configurations = make_configurations({ "--control_plane_url", url, "--s3_bucket", "b", "--upload_file_list", file, "--output_format", "json" });
-		auto store = std::make_shared<RecordingStore>();
-		Commands commands(*configurations, store, std::make_shared<RestClient>(url, "", std::chrono::seconds(3)));
+		PublicationServer server(R"({"success":false,"error":{"code":"PUBLISH_FAILED","message":"no queue confirmed the command"}})", "502 Bad Gateway");
+		for (const auto& [url, reason] : std::map<std::string, std::string>{ { server.url(), "502 PUBLISH_FAILED" }, { "http://127.0.0.1:1", "cannot reach" } })
+		{
+			auto configurations
+				= make_configurations({ "--control_plane_url", url, "--s3_bucket", "b", "--upload_file_list", file, "--output_format", "json", "--target_group", group });
+			auto store = std::make_shared<RecordingStore>();
+			Commands commands(*configurations, store, std::make_shared<RestClient>(url, "", std::chrono::seconds(3)));
 
-		const auto result = commands.run("deploy", {});
+			const auto result = commands.run("deploy", {});
 
-		ASSERT_FALSE(result.has_value());
-		EXPECT_NE(result.error().find(reason), std::string::npos) << result.error();
-		const auto manifest = Release::ReleaseManifest::parse(store->contents().at(store->order().back()));
-		ASSERT_TRUE(manifest.has_value());
-		EXPECT_TRUE(result.error().ends_with(std::format("use 'command download_version {}'", manifest->release_id)))
-			<< "다시 요청할 방법을 알 수 없다: " << result.error();
+			ASSERT_FALSE(result.has_value());
+			EXPECT_NE(result.error().find(reason), std::string::npos) << result.error();
+			const auto manifest = Release::ReleaseManifest::parse(store->contents().at(store->order().back()));
+			ASSERT_TRUE(manifest.has_value());
+			EXPECT_TRUE(
+				result.error().ends_with(std::format("use 'command download_version {}{}'", manifest->release_id, group.empty() ? "" : " --target_group " + group)))
+				<< "같은 대상에 다시 요청할 방법을 알 수 없다: " << result.error();
+		}
 	}
 }
 

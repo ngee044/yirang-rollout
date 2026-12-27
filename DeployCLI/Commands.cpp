@@ -338,8 +338,10 @@ namespace DeployCli
 		auto response = client_->post("/api/v1/deployments", boost::json::serialize(*request));
 		if (!response || !response->ok())
 		{
-			return std::unexpected(std::format("release '{}' was uploaded, but its deployment request failed: {}; to request it again, use 'command download_version {}'",
-											   release_id, response ? failure_reason(response->status_code, response->body) : response.error(), release_id));
+			const auto group = configurations_.target_group();
+			return std::unexpected(std::format(
+				"release '{}' was uploaded, but its deployment request failed: {}; to request it again, use 'command download_version {}{}'", release_id,
+				response ? failure_reason(response->status_code, response->body) : response.error(), release_id, group.empty() ? "" : " --target_group " + group));
 		}
 
 		if (configurations_.output_format() == "json")

@@ -137,7 +137,7 @@ curl -fsS 'http://127.0.0.1:8080/api/v1/results?view=history&device_id=pc-001&li
 {"success":false,"error":{"code":"BAD_REQUEST","message":"..."}}
 ```
 
-요청 ID가 있는 명령의 발행을 어느 큐에서도 확인하지 못하면 `error.request_id`에 그 ID를 함께 반환합니다. SQS가 명령을 받은 뒤 응답만 유실됐을 수 있습니다. 결과를 먼저 조회하고, 다시 보낼 때는 이 ID와 같은 본문을 사용하십시오. 새 ID로 보내면 같은 작업이 두 번 실행될 수 있습니다. CLI에서는 처음과 같은 명령에 `--request_id <ID>`를 붙입니다. `deploy`와 `download_version`에는 이 옵션을 쓸 수 없으므로 `command download_version <릴리스 ID>`로 새로 요청하십시오.
+요청 ID가 있는 명령의 발행을 어느 큐에서도 확인하지 못하면 `error.request_id`에 그 ID를 함께 반환합니다. SQS가 명령을 받은 뒤 응답만 유실됐을 수 있습니다. 결과를 먼저 조회하고, 다시 보낼 때는 이 ID와 같은 본문을 사용하십시오. 새 ID로 보내면 같은 작업이 두 번 실행될 수 있습니다. CLI에서는 처음과 같은 명령에 `--request_id <ID>`를 붙입니다. `deploy`와 `download_version`에는 이 옵션을 쓸 수 없으므로 처음과 같은 `--target_group`을 지정해 `command download_version <릴리스 ID>`로 새로 요청하십시오.
 
 | HTTP | 대표 코드 | 확인할 항목 |
 |---|---|---|
