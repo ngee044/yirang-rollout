@@ -5,16 +5,21 @@
 #include <boost/json.hpp>
 
 #include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <sstream>
+#include <string_view>
 #include <system_error>
 
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -22,8 +27,40 @@ namespace Storage
 {
 	namespace
 	{
+		auto oversized_integer(std::string_view text) -> std::optional<size_t>
+		{
+			for (size_t index = 0; index < text.size(); ++index)
+			{
+				if (text[index] == '"')
+				{
+					for (++index; index < text.size() && text[index] != '"'; ++index)
+					{
+						index += text[index] == '\\' ? 1 : 0;
+					}
+					continue;
+				}
+				if (text[index] != '-' && (text[index] < '0' || text[index] > '9'))
+				{
+					continue;
+				}
+
+				const auto number = text.substr(index, text.find_first_not_of("+-.0123456789eE", index) - index);
+				const auto* last = number.data() + number.size();
+				int64_t integer = 0;
+				uint64_t natural = 0;
+				if (number.find_first_of(".eE") == std::string_view::npos && std::from_chars(number.data(), last, integer).ec != std::errc{}
+					&& std::from_chars(number.data(), last, natural).ec != std::errc{})
+				{
+					return index;
+				}
+				index += number.size() - 1;
+			}
+
+			return std::nullopt;
+		}
+
 #ifdef _WIN32
-		auto write_temporary(const std::filesystem::path& path, const std::string& data) -> std::error_code
+		auto write_temporary(const std::filesystem::path& path, const std::string& data, const std::filesystem::path&) -> std::error_code
 		{
 			const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
 			if (file == INVALID_HANDLE_VALUE)
@@ -56,7 +93,7 @@ namespace Storage
 			return error;
 		}
 #else
-		auto write_temporary(const std::filesystem::path& path, const std::string& data) -> std::error_code
+		auto write_temporary(const std::filesystem::path& path, const std::string& data, const std::filesystem::path& replaced) -> std::error_code
 		{
 			const auto file = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
 			if (file < 0)
@@ -81,6 +118,11 @@ namespace Storage
 				offset += static_cast<size_t>(count);
 			}
 
+			struct stat existing{};
+			if (!error && ::lstat(replaced.c_str(), &existing) == 0 && S_ISREG(existing.st_mode) && ::fchmod(file, existing.st_mode & 0777) < 0)
+			{
+				error = { errno, std::generic_category() };
+			}
 			if (!error && ::fsync(file) < 0)
 			{
 				error = { errno, std::generic_category() };
@@ -96,6 +138,30 @@ namespace Storage
 			return error;
 		}
 #endif
+	}
+
+	auto parse_json_object(const std::string& text) -> std::expected<boost::json::object, std::string>
+	{
+		boost::json::parse_options options;
+		options.numbers = boost::json::number_precision::precise;
+		boost::system::error_code error;
+		auto parsed = boost::json::parse(text, error, {}, options);
+		if (error)
+		{
+			return std::unexpected(error.message());
+		}
+		if (!parsed.is_object())
+		{
+			return std::unexpected("root is not a JSON object");
+		}
+
+		const auto position = oversized_integer(text);
+		if (position)
+		{
+			return std::unexpected(std::format("the integer at byte {} does not fit in 64 bits", *position + 1));
+		}
+
+		return std::move(parsed.as_object());
 	}
 
 	auto read_json_object(const std::filesystem::path& path) -> std::expected<boost::json::object, JsonReadError>
@@ -120,18 +186,13 @@ namespace Storage
 		{
 			return std::unexpected(JsonReadError{ std::format("cannot read '{}'", path.string()), false });
 		}
-		boost::system::error_code error;
-		auto parsed = boost::json::parse(buffer.str(), error);
-		if (error)
+		auto parsed = parse_json_object(buffer.str());
+		if (!parsed)
 		{
-			return std::unexpected(JsonReadError{ std::format("cannot parse '{}': {}", path.string(), error.message()), true });
-		}
-		if (!parsed.is_object())
-		{
-			return std::unexpected(JsonReadError{ std::format("'{}' root is not a JSON object", path.string()), true });
+			return std::unexpected(JsonReadError{ std::format("cannot parse '{}': {}", path.string(), parsed.error()), true });
 		}
 
-		return std::move(parsed.as_object());
+		return std::move(*parsed);
 	}
 
 	auto write_json_object(const std::filesystem::path& path, const boost::json::object& document, TemporaryName name) -> std::expected<void, std::string>
@@ -142,7 +203,7 @@ namespace Storage
 			temporary += std::format(".{}", std::chrono::steady_clock::now().time_since_epoch().count());
 		}
 		temporary += ".tmp";
-		auto error = write_temporary(temporary, boost::json::serialize(document));
+		auto error = write_temporary(temporary, boost::json::serialize(document), path);
 		if (error)
 		{
 			return std::unexpected(std::format("cannot write '{}': {}", temporary.string(), error.message()));

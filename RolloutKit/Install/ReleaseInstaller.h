@@ -32,6 +32,7 @@ namespace Install
 		auto state(void) const -> std::expected<ActivationState, std::string>;
 
 		auto release_directory(const std::string& release_id) const -> std::string;
+		auto current_link(void) const -> std::string;
 
 		auto installed(void) const -> std::expected<std::vector<std::string>, std::string>;
 

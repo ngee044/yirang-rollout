@@ -7,6 +7,7 @@
 
 namespace Storage
 {
+	auto discard_directory(const std::filesystem::path& path) -> std::expected<void, std::string>;
 	auto publish_directory(const std::filesystem::path& root, const std::string& release_id, bool keep_retired = false) -> std::expected<void, std::string>;
 	auto restore_retired(const std::filesystem::path& root, const std::string& release_id) -> std::expected<void, std::string>;
 	auto recover_downloads(const std::filesystem::path& root) -> std::expected<void, std::string>;

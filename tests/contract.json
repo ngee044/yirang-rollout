@@ -5,5 +5,7 @@
     "invalid_ids": ["", ".", "..", "a/b", "a\\b", "C:rel", ".staging-1", ".Agent.lock", ".retired-v1", ".RETIRED-old", "foo\u0000bar", "release.", "release ", "NUL", "com1.log", "a:stream", ".agent.locK", "COM¹", "lpt².txt", "cOm³.exe"],
     "valid_paths": ["app.exe", "lib/app..exe", "cfg/app.json"],
     "invalid_paths": ["", ".", "../escape", "a/../b", "a/./b", "a//b", "a/", "/etc", "c:/file", "d:\\file", "file:stream", "bin/nul.exe", "dir\u0000x/app", "dir/COM¹.exe", "lPt²", ".Yirang-Checksums.json", ".yirang-checksums.json.tmp"],
-    "conflict_pairs": ["App.exe|app.exe", "Å.txt|å.txt", "DIR/한글|dir/한글", "bin|BIN/app", "dir/App|DIR"]
+    "conflict_pairs": ["App.exe|app.exe", "Å.txt|å.txt", "DIR/한글|dir/한글", "bin|BIN/app", "dir/App|DIR"],
+    "valid_integers": ["0", "-0", "-9223372036854775808", "18446744073709551615"],
+    "invalid_integers": ["-9223372036854775809", "18446744073709551616", "99999999999999999999"]
 }

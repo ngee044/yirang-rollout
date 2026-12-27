@@ -29,6 +29,26 @@ namespace Storage
 		}
 	}
 
+	auto discard_directory(const std::filesystem::path& path) -> std::expected<void, std::string>
+	{
+		std::error_code error;
+		std::filesystem::remove_all(path, error);
+		if (!error)
+		{
+			return {};
+		}
+
+		const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+		std::error_code moved;
+		move_directory(path, path.parent_path() / std::format("{}discard-{}", kStagingPrefix, stamp), moved);
+		if (moved)
+		{
+			return std::unexpected(std::format("cannot clear '{}': {}", path.string(), error.message()));
+		}
+
+		return {};
+	}
+
 	auto publish_directory(const std::filesystem::path& root, const std::string& release_id, bool keep_retired) -> std::expected<void, std::string>
 	{
 		auto valid = validate_release_directory(root, release_id);
@@ -57,10 +77,10 @@ namespace Storage
 		}
 		if (replacing)
 		{
-			std::filesystem::remove_all(retired, error);
-			if (error)
+			auto cleared = discard_directory(retired);
+			if (!cleared)
 			{
-				return std::unexpected(std::format("cannot clear '{}': {}", retired, error.message()));
+				return cleared;
 			}
 
 			move_directory(target, retired, error);
@@ -95,15 +115,7 @@ namespace Storage
 			return synced;
 		}
 
-		std::error_code cleanup;
-		std::filesystem::remove_all(retired, cleanup);
-		if (cleanup)
-		{
-			const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-
-			std::error_code ignored;
-			move_directory(retired, root / std::format("{}discard-{}", kStagingPrefix, stamp), ignored);
-		}
+		(void)discard_directory(retired);
 
 		return sync_directory(root);
 	}
@@ -186,9 +198,18 @@ namespace Storage
 				}
 				move_directory(path, root / id, error);
 			}
-			else if (!error && (id.empty() || id != replacement))
+			else if (!error && id.empty())
 			{
-				std::filesystem::remove_all(path, error);
+				std::error_code ignored;
+				std::filesystem::remove_all(path, ignored);
+			}
+			else if (!error && id != replacement)
+			{
+				auto cleared = discard_directory(path);
+				if (!cleared)
+				{
+					return cleared;
+				}
 			}
 			if (error)
 			{

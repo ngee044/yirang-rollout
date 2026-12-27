@@ -141,7 +141,7 @@ release_id=$(printf '%s' "$publication" | jq -er '.data.release_id') &&
 printf '%s\n' "$publication" | jq '.data | {release_id,request_id,targeted,published}'
 ```
 
-**큐 발행과 기기 적용은 별도 단계입니다.** CLI의 종료 코드가 0인지 확인하고 `targeted`와 `published`를 대조합니다. 일부 큐만 발행에 성공하면 CLI는 실패 코드로 종료합니다. 성공한 큐에는 이미 명령이 전달됐을 수 있습니다. `--output_format json`을 사용하면 진단은 표준 오류로 나가고 응답은 표준 출력에서 읽을 수 있습니다.
+**큐 발행과 기기 적용은 별도 단계입니다.** CLI의 종료 코드가 0인지 확인하고 `targeted`와 `published`를 대조합니다. 일부 큐에서만 발행을 확인하면 CLI는 실패 코드로 종료합니다. 확인하지 못한 큐에도 명령이 전달됐을 수 있으므로, 다시 보내기 전에 결과를 먼저 확인합니다. `--output_format json`을 사용하면 진단은 표준 오류로 나가고 응답은 표준 출력에서 읽을 수 있습니다.
 
 ```bash
 "$cli" results --config_path "$cfg" --output_format json |
@@ -176,16 +176,34 @@ printf '%s\n' "$publication" | jq '.data | {release_id,request_id,targeted,publi
 
 마지막 두 명령은 대화형으로 명령명을 입력하거나 위와 같이 명시적으로 승인해야 합니다. 기본 Linux 설치 계정에는 재부팅 권한이 없습니다. 일반적인 배포를 위해 Agent에 관리자 권한을 부여하지 마십시오.
 
+### 같은 요청 다시 보내기
+
+큐가 명령을 받았는지 확인하지 못했다면 결과를 먼저 조회합니다. 결과가 없는 기기가 있으면 처음과 같은 인자에 `--request_id`를 붙여 다시 보냅니다. ID는 발행 오류나 응답에 표시됩니다.
+
+```bash
+"$cli" command apply_version "$release_id" --config_path "$cfg" --target_group kiosk --request_id "$request_id"
+```
+
+- 명령을 이미 처리한 기기는 다시 실행하지 않고 저장한 결과를 보고합니다. 실패한 결과도 그대로 보고하므로, 실패한 작업을 다시 실행하려면 이 옵션 없이 새로 요청합니다.
+- 새 작업에는 이전 ID를 쓰지 마십시오. 기기는 처음 처리한 때부터 15일간 ID와 내용을 대조합니다. 내용이 같으면 실행하지 않고, 다르면 거부합니다.
+- `deploy`와 `download_version`은 실행할 때마다 URL을 새로 서명하므로 이 옵션을 거부합니다. 발행을 확인하지 못했다면 처음과 같은 `--target_group`을 지정해 `command download_version <릴리스 ID>`로 새로 요청합니다. 그룹이 비어 있으면 등록된 모든 기기에 발행됩니다. `deploy`는 파일을 올린 뒤 요청이 실패하면 릴리스 ID와 대상 그룹을 넣은 이 명령을 오류에 표시합니다.
+- CLI가 API의 응답을 받지 못하면 ID가 표시되지 않습니다. 이 경우까지 대비하려면 처음 보낼 때 새 ID를 직접 지정합니다. 영문·숫자·밑줄·하이픈 1~96자를 사용할 수 있습니다.
+
 ### 운영 중 문제가 생기면
 
 | 증상 | 대응 |
 |---|---|
 | URL이 만료되거나 서명 확인 실패 | 버킷·리전, 엔드포인트, 기기 시각과 서명자 자격증명을 확인합니다. `command download_version <id>`로 새 URL을 발급합니다. 기본 수명은 1시간이며 [임시 자격증명 만료](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html)가 더 빠를 수 있습니다. |
+| 다운로드가 `Timeout was reached`로 실패 | 저장소에 5초 안에 연결하지 못했거나 파일 하나를 300초 안에 받지 못했습니다. 10 Mbps 회선에서는 약 375 MB가 넘는 파일을 받을 수 없습니다. 저장소 연결과 회선 속도를 확인합니다. Agent는 파일마다 세 번까지 시도하며, 그동안 다른 명령과 Agent 종료는 기다립니다. |
 | 설치 파일·해시 불일치 | 기존 서비스를 유지하고 캐시를 다시 내려받습니다. `.yirang-checksums.json`은 Agent가 관리합니다. 수동으로 변경하지 마십시오. |
 | 서비스가 준비되지 않음 | 결과의 `detail`과 기기 로그에서 실패 단계와 복구 성공 여부를 확인합니다. 최초 배포라면 실행 파일·인자·준비 확인 설정을 수정한 뒤 새 요청으로 재시도합니다. |
+| `service.executable` 오류로 명령이 거부됨 | 재시작할 때는 현재 릴리스에, 적용하거나 롤백할 때는 전환할 릴리스에 이 파일이 있어야 합니다. 파일이 없으면 실행 중인 서비스를 중지하지 않고 거부합니다. 실행 파일 이름은 버전이 바뀌어도 유지하는 것이 안전합니다. 이름을 바꾼 새 릴리스가 준비되지 않으면 이전 릴리스에는 그 파일이 없어 자동으로 복귀하지 못합니다. 서비스가 내려가면 `service.executable`을 이전 이름으로 되돌리고 Agent를 재시작하십시오. |
+| `health.port` 또는 `service.working_directory` 오류로 명령이 거부됨 | 실행 중인 서비스는 중지하지 않습니다. 기기의 `agent.json`을 고치고 Agent를 재시작한 뒤 새 요청으로 재시도합니다. 작업 폴더는 릴리스 밖의 절대 경로가 안전합니다. 릴리스 안의 폴더가 필요하면 `<service_root>/current/<폴더>`의 절대 경로를 적고, `service_root`도 절대 경로이면 앞부분을 똑같이 적습니다. 이 폴더는 전환할 릴리스에도 있어야 합니다. CLI로 올린 릴리스에는 하위 폴더가 없고, 앱이 실행 중에 만든 폴더는 다음 릴리스로 옮겨지지 않습니다. `releases/<id>`를 직접 적으면 그 릴리스를 다시 적용할 때 서비스가 내려간 채 남을 수 있습니다. `current` 링크를 만들 수 없는 기기에서는 릴리스 밖의 폴더만 사용할 수 있습니다. |
+| `.staging-discard-*` 폴더가 남음 | 앱이 만든 파일의 권한 때문에 Agent가 지우지 못한 이전 폴더입니다. 서비스 실행에는 쓰이지 않습니다. 디스크를 비우려면 권한을 확인하고 직접 삭제하십시오. |
 | 이전 설치본이 정리됨 | 해당 릴리스를 `download_version`으로 다시 받고 성공 확인 후 `apply_version`을 요청합니다. |
 | 복구용 설치본과 새 캐시의 내용이 다름 | 자동 복구에 쓰는 설치본을 보존하기 위해 교체를 거부합니다. 보관한 설치본으로 돌아가려면 `rollback_version`을, 변경한 파일을 배포하려면 새 릴리스 ID를 사용하십시오. |
 | 같은 ID로 교체 중 준비 확인 결과를 저장하지 못함 | 저장 공간과 쓰기 권한을 복구하십시오. 서비스가 실행 중이면 같은 캐시로 `apply_version`을 다시 요청하고, 종료됐다면 Agent를 재시작해 복구 결과를 확인하십시오. 교체가 확정될 때까지 다른 릴리스로 전환할 수 없습니다. |
+| 발행 오류에 `no queue confirmed the command` 또는 `publication was not confirmed`가 표시됨 | 큐가 명령을 받았지만 응답만 유실됐을 수 있습니다. 오류나 응답에 표시된 `request_id`의 결과를 먼저 확인합니다. 다시 보낼 때는 [같은 요청 다시 보내기](#같은-요청-다시-보내기)를 따르십시오. API를 직접 호출했다면 같은 `request_id`와 같은 본문을 사용합니다. |
 | 명령이 중복 전달됨 | 상태 변경 요청의 ID와 내용을 15일간 대조합니다. 같은 ID로 다른 내용을 보내지 마십시오. 실행 여부가 불확실한 재부팅·정리는 기기 상태를 먼저 확인합니다. |
 | 결과 누락 | 등록한 이름과 기기 ID, 발신자 ID, 결과 큐, 보관 기간과 API의 이력 파일 쓰기 권한을 확인합니다. 결과 보고 전송 실패만으로 명령을 다시 실행하지 않습니다. |
 | DLQ에 메시지가 쌓임 | 원본 큐·기기 로그·요청 ID·실패 사유를 대조합니다. 만료 URL은 다시 발급하고, 복구가 확인된 메시지만 [재처리 절차](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-configure-dead-letter-queue-redrive.html)에 따라 처리합니다. |
@@ -231,7 +249,9 @@ systemctl is-active yirang-agent
 sudo journalctl -u yirang-agent -n 50 --no-pager
 ```
 
-상태는 `/var/lib/yirang-agent/`, 로그는 `/var/log/yirang-agent/`에 둡니다. 설정 변경 후에는 `sudo systemctl restart yirang-agent`를 실행합니다. 서비스는 `KillMode=process`로 Agent 재시작 시 기존 프로그램을 인계합니다. 패키지 제거 전에는 배포한 프로그램을 별도로 종료할지 확인하십시오. 제거 시 사용자 설정과 데이터가 남습니다.
+상태는 `/var/lib/yirang-agent/`, 로그는 `/var/log/yirang-agent/`에 둡니다. 설정 변경 후에는 `sudo systemctl restart yirang-agent`를 실행합니다. 서비스는 `KillMode=process`로 Agent 재시작 시 기존 프로그램을 인계합니다. 큐에서 명령을 기다리던 Agent는 진행 중인 수신이 끝난 뒤 종료하므로 중지와 재시작에 20초 넘게 걸릴 수 있습니다. 패키지 제거 전에는 배포한 프로그램을 별도로 종료할지 확인하십시오. 제거 시 사용자 설정과 데이터가 남습니다.
+
+배포한 프로그램은 호스트의 `/tmp`와 `/var/tmp`를 다른 프로세스와 함께 사용합니다. 다른 계정이 같은 이름의 파일이나 링크를 먼저 만들 수 있으므로, 프로그램은 임시 파일을 `mkstemp`처럼 배타적으로 생성해야 합니다. Agent를 재시작하거나 패키지를 갱신해도 임시 파일이 유지됩니다. 임시 폴더를 분리했던 이전 패키지에서 처음 갱신할 때는 실행 중인 프로그램의 임시 파일이 한 번 사라집니다. 갱신 직후 해당 기기에 `restart_service`를 실행하십시오.
 
 ### Windows x64
 

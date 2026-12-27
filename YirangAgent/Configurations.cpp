@@ -162,6 +162,17 @@ namespace YirangAgent
 			return loaded_;
 		}
 
+		auto valid = validate_values();
+		if (!valid && !load_warning_.empty())
+		{
+			return std::unexpected(std::format("{} ({})", valid.error(), load_warning_));
+		}
+
+		return valid;
+	}
+
+	auto Configurations::validate_values(void) const -> std::expected<void, std::string>
+	{
 		if (device_id_.empty())
 		{
 			return std::unexpected("device_id is required");
@@ -188,19 +199,31 @@ namespace YirangAgent
 	auto Configurations::load(void) -> void
 	{
 		File source;
+		std::error_code error;
 		std::expected<void, std::string> opened;
-		try
+		if (!std::filesystem::exists(config_path_, error))
 		{
-			opened = source.open(config_path_, std::ios::in | std::ios::binary, std::locale::classic());
+			opened = std::unexpected(error ? error.message() : "no such file");
 		}
-		catch (const std::exception& exception)
+		else if (std::filesystem::is_directory(config_path_, error))
 		{
-			Logger::handle().write(LogTypes::Warning, std::format("cannot open configuration file: {}", exception.what()));
-			return;
+			opened = std::unexpected("is a directory");
+		}
+		else
+		{
+			try
+			{
+				opened = source.open(config_path_, std::ios::in | std::ios::binary, std::locale::classic());
+			}
+			catch (const std::exception& exception)
+			{
+				opened = std::unexpected(exception.what());
+			}
 		}
 		if (!opened)
 		{
-			Logger::handle().write(LogTypes::Warning, std::format("cannot open configuration file: {}", config_path_));
+			load_warning_ = std::format("cannot open configuration file '{}': {}", config_path_, opened.error());
+			Logger::handle().write(LogTypes::Warning, load_warning_);
 			return;
 		}
 

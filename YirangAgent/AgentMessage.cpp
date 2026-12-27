@@ -1,5 +1,7 @@
 #include "AgentMessage.h"
 
+#include "JsonFile.h"
+
 #include <boost/json.hpp>
 
 #include <format>
@@ -8,22 +10,13 @@ namespace YirangAgent
 {
 	auto parse_agent_message(const std::string& text) -> std::expected<AgentMessage, std::string>
 	{
-		boost::json::value parsed;
-		try
+		const auto parsed = Storage::parse_json_object(text);
+		if (!parsed)
 		{
-			parsed = boost::json::parse(text);
-		}
-		catch (const std::exception& exception)
-		{
-			return std::unexpected(std::format("cannot parse agent message: {}", exception.what()));
+			return std::unexpected(std::format("cannot parse agent message: {}", parsed.error()));
 		}
 
-		if (!parsed.is_object())
-		{
-			return std::unexpected("agent message root is not a JSON object");
-		}
-
-		const auto& root = parsed.as_object();
+		const auto& root = *parsed;
 		if (root.contains("device_id") && root.contains("success") && root.contains("detail"))
 		{
 			return std::unexpected("a result report is not an agent command");

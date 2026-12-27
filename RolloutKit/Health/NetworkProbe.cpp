@@ -37,11 +37,22 @@ namespace Health
 
 	NetworkProbe::NetworkProbe(const HealthCheckSpec& spec) : spec_(spec) { ensure_global_initialised(); }
 
+	auto NetworkProbe::validate(const HealthCheckSpec& spec) -> std::expected<void, std::string>
+	{
+		if (spec.kind != CheckKind::Process && (spec.port < 1 || spec.port > 65535))
+		{
+			return std::unexpected(std::format("health.port must be within 1-65535 for tcp/http checks, got {}", spec.port));
+		}
+
+		return {};
+	}
+
 	auto NetworkProbe::probe(void) -> std::expected<void, std::string>
 	{
-		if (spec_.port == 0)
+		auto valid = validate(spec_);
+		if (!valid)
 		{
-			return std::unexpected("port is required for tcp/http health check");
+			return valid;
 		}
 
 		if (spec_.kind == CheckKind::Tcp)

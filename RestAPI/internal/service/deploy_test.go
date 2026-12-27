@@ -533,6 +533,23 @@ func TestCommandRejectsOversizedEncodedEnvelopeBeforeSending(t *testing.T) {
 	}
 }
 
+func TestCommandRejectsIntegersTheAgentCannotRepresent(t *testing.T) {
+	for value, accepted := range map[string]bool{
+		"18446744073709551615": true, "-9223372036854775808": true, "1e30": true, `"99999999999999999999"`: true,
+		"18446744073709551616": false, "-9223372036854775809": false,
+	} {
+		svc, publisher, _ := newService(t, fleet(1))
+		payload := json.RawMessage(`{"path":"app.json","values":{"serial":[` + value + `]}}`)
+		_, err := svc.Command(context.Background(), CommandRequest{Command: models.CommandUpdateConfiguration, Payload: payload})
+		if accepted && (err != nil || !strings.Contains(publisher.anyBody(t), value)) {
+			t.Errorf("%s must be forwarded unchanged: %v", value, err)
+		}
+		if !accepted && (!errors.Is(err, apierr.ErrBadRequest) || len(publisher.sent) != 0) {
+			t.Errorf("%s: err = %v, sent %d", value, err, len(publisher.sent))
+		}
+	}
+}
+
 func TestEncodedEnvelopeMustBeReadableAtTheAgentDepthLimit(t *testing.T) {
 	for _, depth := range []int{32, 33} {
 		svc, publisher, _ := newService(t, fleet(1))

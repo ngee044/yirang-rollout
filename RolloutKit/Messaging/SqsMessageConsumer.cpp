@@ -10,6 +10,8 @@ namespace Messaging
 {
 	namespace
 	{
+		constexpr int kResponseMarginSeconds = 10;
+
 		auto make_consumer_config(const QueueOptions& options) -> AWSSQSConsumerConfig
 		{
 			AWSSQSConsumerConfig config;
@@ -23,8 +25,8 @@ namespace Messaging
 
 	SqsMessageConsumer::SqsMessageConsumer(const QueueOptions& options) : options_(options), consumer_(nullptr), handler_registered_(false)
 	{
-
-		const auto configuration = AwsRuntime::configuration(options_.region, options_.endpoint, options_.allow_insecure_tls);
+		auto configuration = AwsRuntime::configuration(options_.region, options_.endpoint, options_.allow_insecure_tls);
+		configuration.requestTimeoutMs = (options_.wait_time_seconds + kResponseMarginSeconds) * 1000;
 		const auto consume_config = make_consumer_config(options_);
 
 		if (!options_.access_key.empty())

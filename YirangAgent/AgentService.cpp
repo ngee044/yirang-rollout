@@ -38,22 +38,13 @@ namespace YirangAgent
 
 		auto parse_object(const std::string& payload) -> std::expected<boost::json::object, std::string>
 		{
-			boost::json::value parsed;
-			try
+			auto parsed = Storage::parse_json_object(payload);
+			if (!parsed)
 			{
-				parsed = boost::json::parse(payload);
-			}
-			catch (const std::exception& exception)
-			{
-				return std::unexpected(std::format("cannot parse payload: {}", exception.what()));
+				return std::unexpected(std::format("cannot parse payload: {}", parsed.error()));
 			}
 
-			if (!parsed.is_object())
-			{
-				return std::unexpected("payload is not a JSON object");
-			}
-
-			return parsed.as_object();
+			return parsed;
 		}
 
 		auto merge_object(boost::json::object& target, const boost::json::object& changes) -> uint32_t
@@ -243,7 +234,7 @@ namespace YirangAgent
 		auto parsed = parse_agent_message(raw_message);
 		if (!parsed)
 		{
-			Logger::handle().write(LogTypes::Error, std::format("cannot parse agent message: {}", parsed.error()));
+			Logger::handle().write(LogTypes::Error, parsed.error());
 			report(std::string(), std::string(), std::expected<void, std::string>(std::unexpect, parsed.error()));
 			forget_failure();
 
@@ -464,12 +455,12 @@ namespace YirangAgent
 		const auto target = version_directory(*release_id);
 		const auto staging = version_directory(Storage::kStagingPrefix + *release_id);
 
-		std::error_code error;
-		std::filesystem::remove_all(staging, error);
-		if (error)
+		auto cleared = Storage::discard_directory(staging);
+		if (!cleared)
 		{
-			return std::unexpected(std::format("cannot clear download staging directory: {}", error.message()));
+			return cleared;
 		}
+		std::error_code error;
 		std::filesystem::create_directories(staging, error);
 		if (error)
 		{

@@ -32,7 +32,7 @@ namespace Health
 		CheckPurpose purpose{ CheckPurpose::Liveness };
 
 		std::string host{ "127.0.0.1" };
-		uint16_t port{ 0 };
+		int32_t port{ 0 };
 
 		std::string path{ "/" };
 		int32_t expected_status{ 200 };

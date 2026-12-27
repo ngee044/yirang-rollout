@@ -2,6 +2,7 @@
 
 #include "ArtifactKey.h"
 #include "CommandNames.h"
+#include "JsonFile.h"
 #include "Logger.h"
 #include "ReleaseManifest.h"
 
@@ -95,22 +96,13 @@ namespace DeployCli
 
 		auto parse_object(const std::string& text, const char* label = "response") -> std::expected<boost::json::object, std::string>
 		{
-			boost::json::value parsed;
-			try
+			auto parsed = Storage::parse_json_object(text);
+			if (!parsed)
 			{
-				parsed = boost::json::parse(text);
-			}
-			catch (const std::exception& exception)
-			{
-				return std::unexpected(std::format("{} is not valid JSON: {}", label, exception.what()));
+				return std::unexpected(std::format("cannot parse {}: {}", label, parsed.error()));
 			}
 
-			if (!parsed.is_object())
-			{
-				return std::unexpected(std::format("{} root is not a JSON object", label));
-			}
-
-			return parsed.as_object();
+			return parsed;
 		}
 
 		auto display_text(std::string_view text) -> std::string
@@ -215,7 +207,10 @@ namespace DeployCli
 			}
 			if (successful != targeted->as_int64())
 			{
-				return std::unexpected(std::format("publication failed for {} of {} device(s)", targeted->as_int64() - successful, targeted->as_int64()));
+				const auto request_id = text_of(data->as_object(), "request_id");
+				const auto resendable = !request_id.empty() && text_of(data->as_object(), "command") != Names::kDownloadVersion;
+				return std::unexpected(std::format("publication was not confirmed for {} of {} device(s); check their results before retrying{}",
+												   targeted->as_int64() - successful, targeted->as_int64(), resendable ? " with --request_id " + request_id : ""));
 			}
 
 			return {};
@@ -283,6 +278,11 @@ namespace DeployCli
 			return std::unexpected(std::format("unknown command '{}'", name));
 		}
 
+		if (configurations_.request_id() && name != "command")
+		{
+			return std::unexpected(std::format("--request_id resends an earlier agent command and cannot be used with '{}'", name));
+		}
+
 		return iter->second(arguments);
 	}
 
@@ -336,14 +336,12 @@ namespace DeployCli
 		(*request)["group"] = configurations_.target_group();
 
 		auto response = client_->post("/api/v1/deployments", boost::json::serialize(*request));
-		if (!response)
+		if (!response || !response->ok())
 		{
-			return std::unexpected(response.error());
-		}
-
-		if (!response.value().ok())
-		{
-			return std::unexpected(std::format("deployment request rejected: {}", failure_reason(response.value().status_code, response.value().body)));
+			const auto group = configurations_.target_group();
+			return std::unexpected(std::format(
+				"release '{}' was uploaded, but its deployment request failed: {}; to request it again, use 'command download_version {}{}'", release_id,
+				response ? failure_reason(response->status_code, response->body) : response.error(), release_id, group.empty() ? "" : " --target_group " + group));
 		}
 
 		if (configurations_.output_format() == "json")
@@ -413,6 +411,10 @@ namespace DeployCli
 			{
 				return std::unexpected("download_version requires a release_id (yirang command download_version <release_id>)");
 			}
+			if (configurations_.request_id())
+			{
+				return std::unexpected("--request_id cannot be used with download_version: every run signs new URLs, so it is always a new request");
+			}
 
 			auto manifest = download_manifest(arguments.at(1));
 			if (!manifest)
@@ -472,6 +474,11 @@ namespace DeployCli
 			return std::unexpected(std::format("{} does not accept arguments", name));
 		}
 
+		if (const auto request_id = configurations_.request_id())
+		{
+			payload["request_id"] = *request_id;
+		}
+
 		boost::json::object request;
 		request["command"] = name;
 		request["group"] = configurations_.target_group();
@@ -485,7 +492,7 @@ namespace DeployCli
 
 		if (!response.value().ok())
 		{
-			return std::unexpected(std::format("command rejected: {}", failure_reason(response.value().status_code, response.value().body)));
+			return std::unexpected(std::format("command failed: {}", failure_reason(response.value().status_code, response.value().body)));
 		}
 
 		present(std::format("published {}", name), response.value().body);
@@ -549,6 +556,16 @@ namespace DeployCli
 			if (!sent)
 			{
 				return std::unexpected(std::format("cannot upload '{}' to '{}': {}", entry.source_path, key.value(), sent.error()));
+			}
+
+			auto current = Release::ReleaseManifest::file_sha256(entry.source_path);
+			if (!current)
+			{
+				return std::unexpected(current.error());
+			}
+			if (*current != entry.sha256)
+			{
+				return std::unexpected(std::format("'{}' changed while it was being uploaded, so the release was not published", entry.source_path));
 			}
 
 			Logger::handle().write(LogTypes::Information, std::format("uploaded {} -> {}", entry.install_path, key.value()));

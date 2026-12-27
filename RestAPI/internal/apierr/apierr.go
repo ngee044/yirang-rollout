@@ -23,9 +23,10 @@ const (
 const statusClientClosed = 499
 
 type Error struct {
-	Code    string
-	Message string
-	Status  int
+	Code      string
+	Message   string
+	Status    int
+	RequestID string
 
 	cause error
 }
@@ -106,12 +107,12 @@ func UnsupportedMedia(got string) *Error {
 	}
 }
 
-func AllTargetsFailed(targeted int) *Error {
-	return &Error{
-		Code:    CodePublishFailed,
-		Message: fmt.Sprintf("no queue accepted the command (%d of %d targets failed); see server logs for the per-queue reason", targeted, targeted),
-		Status:  http.StatusBadGateway,
+func AllTargetsFailed(targeted int, requestID string) *Error {
+	message := fmt.Sprintf("no queue confirmed the command (%d of %d targets failed); see server logs for the per-queue reason", targeted, targeted)
+	if requestID != "" {
+		message += fmt.Sprintf("; request_id %q may still have been delivered, so check its result first and retry only with this request_id and the same body", requestID)
 	}
+	return &Error{Code: CodePublishFailed, Message: message, Status: http.StatusBadGateway, RequestID: requestID}
 }
 
 func Internal(cause error, format string, args ...any) *Error {

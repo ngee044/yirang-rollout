@@ -73,7 +73,7 @@ stop_process() {
 	[ -n "$pid" ] || return 0
 	owned_process "$pid" "$WORK_DIR/" || return 1
 	kill -TERM "$pid" 2>/dev/null || return 1
-	for _ in $(seq 1 48); do
+	for _ in $(seq 1 100); do
 		if ! kill -0 "$pid" 2>/dev/null; then
 			wait "$pid"
 			return $?
@@ -691,19 +691,19 @@ scenario_17() {
 }
 
 scenario_05() {
-	note "TC-E2E-05 같은 버전의 재발행과 이전 명령 재전달"
-	local request
+	note "TC-E2E-05 같은 버전의 재발행과 이전 명령 재전송"
+	local reissued
 	send_command apply_version "$V2_ID" kiosk || return 1
-	wait_for_report ".request_id==\"$LAST_REQUEST_ID\" and .success==true" "동일 버전 재발행" || return 1
+	reissued="$LAST_REQUEST_ID"
+	wait_for_report ".request_id==\"$reissued\" and .success==true" "동일 버전 재발행" || return 1
 	check "재발행 전후 PID 유지" "$(runtime_pid pc-001)" "$V2_PID" || return 1
-	request="$(jq -cn --arg id "$V1_REQUEST" --arg rel "$V1_ID" '{command:"apply_version",group:"kiosk",payload:{release_id:$rel,request_id:$id}}')" || return 1
-	curl -fsS -H "Content-Type: application/json" -d "$request" "$API_URL/api/v1/commands" >/dev/null || return 1
+	send_command apply_version "$V1_ID" kiosk --request_id "$V1_REQUEST" || return 1
 	: > "$REPORTS"
-	wait_for_report ".request_id==\"$V1_REQUEST\" and .success==true" "지연 재전달 확인" || return 1
-	check "지연 재전달 후 v2 유지" "$(state_field pc-001 active)" "$V2_ID" || return 1
-	check "재전달 전후 PID 유지" "$(runtime_pid pc-001)" "$V2_PID" || return 1
+	wait_for_report ".request_id==\"$V1_REQUEST\" and .success==true" "이전 명령 재전송 확인" || return 1
+	check "이전 명령 재전송 후 v2 유지" "$(state_field pc-001 active)" "$V2_ID" || return 1
+	check "재전송 전후 PID 유지" "$(runtime_pid pc-001)" "$V2_PID" || return 1
 	"$CLI" results latest --config_path "$CLI_CONFIG" --output_format json \
-		| jq -e --arg id "$LAST_REQUEST_ID" 'any(.data.reports[]; .device_id=="pc-001" and .request_id==$id and .success)' >/dev/null || return 1
+		| jq -e --arg id "$reissued" 'any(.data.reports[]; .device_id=="pc-001" and .request_id==$id and .success)' >/dev/null || return 1
 }
 
 scenario_18() {
@@ -737,15 +737,16 @@ scenario_10() {
 }
 
 scenario_14() {
-	note "TC-E2E-14 원격 설정 갱신 — update_configuration 뒤 restart_service 로 적용"
+	note "TC-E2E-14 원격 설정 갱신 — update_configuration 뒤 restart_service 로 적용, 이전 갱신의 재전송"
 
-	local before after
+	local before after updated config="$WORK_DIR/devices/pc-001/service/releases/$V1_ID/app.json"
 	before="$(runtime_pid pc-001)"
 
 	check_marker pc-001 "$before" v1 initial || return 1
 
 	send_command update_configuration app.json kiosk --config_values '{"label":"updated"}' || return 1
-	wait_for_report ".device_id==\"pc-001\" and .command==\"update_configuration\" and .success==true and .request_id==\"$LAST_REQUEST_ID\"" "pc-001 update_configuration" || return 1
+	updated="$LAST_REQUEST_ID"
+	wait_for_report ".device_id==\"pc-001\" and .command==\"update_configuration\" and .success==true and .request_id==\"$updated\"" "pc-001 update_configuration" || return 1
 
 	check_marker pc-001 "$before" v1 initial || return 1
 	check "갱신이 프로세스를 건드리지 않음" "$(runtime_pid pc-001)" "$before" || return 1
@@ -760,6 +761,13 @@ scenario_14() {
 	check "재시작한 프로세스가 살아 있음" "$(alive "$after")" "alive" || return 1
 	check "state.json active 도 그대로" "$(state_field pc-001 active)" "$V1_ID" || return 1
 	check_marker pc-001 "$after" v1 updated || return 1
+
+	send_command update_configuration app.json kiosk --config_values '{"label":"later"}' || return 1
+	wait_for_report ".request_id==\"$LAST_REQUEST_ID\" and .success==true" "pc-001 다음 설정 갱신" || return 1
+	: > "$REPORTS"
+	send_command update_configuration app.json kiosk --config_values '{"label":"updated"}' --request_id "$updated" || return 1
+	wait_for_report ".request_id==\"$updated\" and .success==true" "이전 설정 갱신 재전송 확인" || return 1
+	check "재전송한 이전 갱신이 나중 설정을 덮어쓰지 않음" "$(jq -r .label "$config")" "later" || return 1
 }
 
 scenario_19() {
@@ -820,6 +828,20 @@ scenario_16() {
 	check "활성 릴리스는 그대로" "$(state_field pc-001 active)" "$V1_ID" || return 1
 	check "가동 중 서비스가 살아 있음" "$(alive "$before_pid")" "alive" || return 1
 	check "pid 가 그대로 (서비스 무영향)" "$(runtime_pid pc-001)" "$before_pid" || return 1
+}
+
+scenario_20() {
+	note "TC-E2E-20 기본 수신 대기 시간으로 오래 쉰 뒤에도 다음 명령을 바로 처리"
+	local config="$WORK_DIR/devices/pc-002/agent.json"
+	stop_process "$AGENT_PC002_PID" || return 1
+	AGENT_PC002_PID=""
+	jq 'del(.poll_wait_seconds, .visibility_timeout_seconds)' "$config" > "$config.defaults" || return 1
+	"$AGENT" --config_path "$config.defaults" >>"$WORK_DIR/logs/agent-pc-002.log" 2>&1 &
+	AGENT_PC002_PID=$!
+	sleep 25
+	: > "$REPORTS"
+	send_command current_status "" backoffice || return 1
+	wait_for_report '.device_id=="pc-002" and .command=="current_status" and .success==true' "유휴 뒤 첫 명령" 15 || return 1
 }
 
 monotonic_ms() {
@@ -938,6 +960,7 @@ main() {
 		status=0; scenario_12 || status=1; record TC-E2E-12 "$status"
 		status=0; scenario_16 || status=1; record TC-E2E-16 "$status"
 		status=0; scenario_18 || status=1; record TC-E2E-18 "$status"
+		status=0; scenario_20 || status=1; record TC-E2E-20 "$status"
 	else
 		note "TC-E2E-01 이 실패해 후속 시나리오를 건너뜁니다(선행 릴리스가 없습니다)."
 	fi

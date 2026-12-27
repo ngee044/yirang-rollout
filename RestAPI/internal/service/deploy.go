@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -279,7 +280,7 @@ func (s *Service) publish(ctx context.Context, command, group string, fields com
 		return nil, apierr.MessageTooLarge(maxMessageBytes)
 	}
 
-	if err := validateDepth(body); err != nil {
+	if err := validateEnvelope(body); err != nil {
 		return nil, err
 	}
 
@@ -317,7 +318,7 @@ func (s *Service) publish(ctx context.Context, command, group string, fields com
 	}
 
 	if result.Published == 0 {
-		return nil, apierr.AllTargetsFailed(result.Targeted)
+		return nil, apierr.AllTargetsFailed(result.Targeted, requestID)
 	}
 
 	return result, nil
@@ -411,7 +412,7 @@ func (id *RequestID) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func validateDepth(body []byte) error {
+func validateEnvelope(body []byte) error {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
 	depth := 0
@@ -423,6 +424,9 @@ func validateDepth(body []byte) error {
 		if err != nil {
 			return apierr.BadRequest("invalid command envelope")
 		}
+		if number, ok := token.(json.Number); ok && oversizedInteger(number.String()) {
+			return apierr.BadRequest("command envelope contains an integer that does not fit in 64 bits")
+		}
 		switch token {
 		case json.Delim('{'), json.Delim('['):
 			depth++
@@ -433,4 +437,13 @@ func validateDepth(body []byte) error {
 			depth--
 		}
 	}
+}
+
+func oversizedInteger(number string) bool {
+	if strings.ContainsAny(number, ".eE") {
+		return false
+	}
+	_, signedErr := strconv.ParseInt(number, 10, 64)
+	_, unsignedErr := strconv.ParseUint(number, 10, 64)
+	return signedErr != nil && unsignedErr != nil
 }

@@ -51,6 +51,7 @@ namespace DeployCli
 		auto confirm_token(void) const -> std::string;
 
 		auto config_values(void) const -> std::string;
+		auto request_id(void) const -> std::optional<std::string>;
 
 	private:
 		auto load(void) -> void;
@@ -85,6 +86,7 @@ namespace DeployCli
 		std::string confirm_token_;
 
 		std::string config_values_;
+		std::optional<std::string> request_id_;
 
 		std::optional<std::string> load_warning_;
 	};
