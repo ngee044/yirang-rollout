@@ -196,7 +196,8 @@ printf '%s\n' "$publication" | jq '.data | {release_id,request_id,targeted,publi
 | URL이 만료되거나 서명 확인 실패 | 버킷·리전, 엔드포인트, 기기 시각과 서명자 자격증명을 확인합니다. `command download_version <id>`로 새 URL을 발급합니다. 기본 수명은 1시간이며 [임시 자격증명 만료](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html)가 더 빠를 수 있습니다. |
 | 다운로드가 `Timeout was reached`로 실패 | 저장소에 5초 안에 연결하지 못했거나 파일 하나를 300초 안에 받지 못했습니다. 10 Mbps 회선에서는 약 375 MB가 넘는 파일을 받을 수 없습니다. 저장소 연결과 회선 속도를 확인합니다. Agent는 파일마다 세 번까지 시도하며, 그동안 다른 명령과 Agent 종료는 기다립니다. |
 | 설치 파일·해시 불일치 | 기존 서비스를 유지하고 캐시를 다시 내려받습니다. `.yirang-checksums.json`은 Agent가 관리합니다. 수동으로 변경하지 마십시오. |
-| 서비스가 준비되지 않음 | 결과의 `detail`과 기기 로그에서 실패 단계와 복구 성공 여부를 확인합니다. 최초 배포라면 실행 파일·인자·준비 확인 설정을 수정한 뒤 새 요청으로 재시도합니다. |
+| 서비스가 준비되지 않음 | `service.startup_timeout_seconds` 안에 준비 검사와 프로세스 생존 확인을 마쳐야 합니다. `health.timeout_ms`가 더 길어도 기한 뒤에 도착한 HTTP 200 응답은 실패로 처리합니다. 결과의 `detail`에서 복구 여부를 확인하고, 최초 배포라면 실행 파일·인자·준비 확인 설정을 수정한 뒤 새 요청으로 재시도합니다. |
+| `cannot record the stop` 또는 `the runtime record belongs to a different instance` | Agent가 중지를 요청하기 전에 작업을 중단했습니다. `runtime.json`을 삭제하지 말고 서비스 경로의 쓰기 권한과 여유 공간, 기록된 PID와 시작 시각이 실제 프로세스와 일치하는지 확인하십시오. |
 | `service.executable` 오류로 명령이 거부됨 | 재시작할 때는 현재 릴리스에, 적용하거나 롤백할 때는 전환할 릴리스에 이 파일이 있어야 합니다. 파일이 없으면 실행 중인 서비스를 중지하지 않고 거부합니다. 실행 파일 이름은 버전이 바뀌어도 유지하는 것이 안전합니다. 이름을 바꾼 새 릴리스가 준비되지 않으면 이전 릴리스에는 그 파일이 없어 자동으로 복귀하지 못합니다. 서비스가 내려가면 `service.executable`을 이전 이름으로 되돌리고 Agent를 재시작하십시오. |
 | `health.port` 또는 `service.working_directory` 오류로 명령이 거부됨 | 실행 중인 서비스는 중지하지 않습니다. 기기의 `agent.json`을 고치고 Agent를 재시작한 뒤 새 요청으로 재시도합니다. 작업 폴더는 릴리스 밖의 절대 경로가 안전합니다. 릴리스 안의 폴더가 필요하면 `<service_root>/current/<폴더>`의 절대 경로를 적고, `service_root`도 절대 경로이면 앞부분을 똑같이 적습니다. 이 폴더는 전환할 릴리스에도 있어야 합니다. CLI로 올린 릴리스에는 하위 폴더가 없고, 앱이 실행 중에 만든 폴더는 다음 릴리스로 옮겨지지 않습니다. `releases/<id>`를 직접 적으면 그 릴리스를 다시 적용할 때 서비스가 내려간 채 남을 수 있습니다. `current` 링크를 만들 수 없는 기기에서는 릴리스 밖의 폴더만 사용할 수 있습니다. |
 | `.staging-discard-*` 폴더가 남음 | 앱이 만든 파일의 권한 때문에 Agent가 지우지 못한 이전 폴더입니다. 서비스 실행에는 쓰이지 않습니다. 디스크를 비우려면 권한을 확인하고 직접 삭제하십시오. |
@@ -217,7 +218,7 @@ Agent는 잘못된 봉투나 영구 오류를 보고한 뒤 소비합니다. 일
 | `<version_root>/<id>/` | 다운로드 원본과 검증 목록 |
 | `<service_root>/releases/<id>/` | 설치된 서비스 파일과 설치 시 확인한 해시 목록. 설정 병합은 이 사본만 바꿉니다. |
 | `<service_root>/state.json` | 활성판, 이전판, 자동 복구 후보, 기동·복구 진행 상태 |
-| `<service_root>/runtime.json` | 실행 중인 프로세스와 시작 시각·부팅 식별자 |
+| `<service_root>/runtime.json` | 릴리스, 프로세스 ID, 시작 시각, 부팅 식별자와 중지 진행 여부 |
 | `<service_root>/commands.json` | 요청 지문과 처리 결과. 설치 경로가 없으면 실제 캐시 폴더의 부모에 `.<캐시 폴더명>.commands.json`을 기록합니다. |
 
 캐시의 부모 폴더도 신뢰할 수 있는 계정만 쓰도록 설정하십시오. 같은 캐시에 `service_root`를 처음 지정하면 Agent는 설치 이력에 없는 요청 ID를 기존 캐시 이력에서도 확인합니다. 새 결과는 설치 경로에 기록합니다. 사용 중인 설치 경로를 옮기거나 해제할 때는 Agent를 중지하고 처리 이력도 함께 이관하십시오.

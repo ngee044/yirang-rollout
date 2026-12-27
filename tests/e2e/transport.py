@@ -27,20 +27,24 @@ class Queues(HTTPServer):
         self.deleted = Event()
         self.blocked = Event()
         self.release = Event()
-        self.hold = False
+        self.hold = None
+        self.omit_id = False
 
     def respond(self, operation, request):
         queue = request["QueueUrl"]
-        if self.hold and operation == "ReceiveMessage" and queue == self.results:
+        if operation == "ReceiveMessage" and queue == self.hold:
             self.blocked.set()
             self.release.wait(15)
-            return 200, {}
+            if queue == self.results:
+                return 200, {}
         key = (queue, operation)
         self.calls[key] += 1
         if self.calls[key] <= 2:
             return 503, {"__type": "ServiceUnavailable", "message": "retry test"}
         if operation == "SendMessage":
             self.messages[queue] = request["MessageBody"]
+            if self.omit_id:
+                return 200, {}
             return 200, {"MessageId": "retry-test"}
         if operation == "ReceiveMessage":
             if queue not in self.messages:
@@ -169,6 +173,49 @@ def delivery(queues, port, workspace, env):
     print(
         "PASS SQS command and result delivery after two HTTP 503 responses per operation"
     )
+    queues.omit_id = True
+    command["payload"]["request_id"] = "unconfirmed"
+    api.request(
+        "POST",
+        "/api/v1/commands",
+        json.dumps(command),
+        {"Content-Type": "application/json"},
+    )
+    reply = api.getresponse()
+    body = json.loads(reply.read())
+    api.close()
+    queues.omit_id = False
+    if (
+        reply.status != 502
+        or body["success"]
+        or body["error"]["code"] != "PUBLISH_FAILED"
+        or body["error"]["request_id"] != "unconfirmed"
+        or json.loads(queues.messages[queues.commands])["payload"]["request_id"]
+        != "unconfirmed"
+    ):
+        raise RuntimeError(body)
+    print("PASS SQS response without a message ID preserves the request ID on failure")
+
+    queues.hold = queues.commands
+    queues.deleted.clear()
+    sent = queues.calls[queues.results, "SendMessage"]
+    with process([agent, "--config_path", path], env, workspace, log) as child:
+        try:
+            if not queues.blocked.wait(10):
+                raise TimeoutError("No pending long poll")
+            child.terminate()
+            wait_for_log(child, log, "stop requested")
+        finally:
+            queues.release.set()
+        if child.wait(12) != 0:
+            raise RuntimeError(log.read_text())
+    if queues.commands in queues.messages:
+        raise RuntimeError("The long poll did not return the queued command")
+    if queues.deleted.is_set() or queues.calls[queues.results, "SendMessage"] != sent:
+        raise RuntimeError(f"Handled command during shutdown: {log.read_text()}")
+    queues.blocked.clear()
+    queues.release.clear()
+    print("PASS agent leaves a command received after SIGTERM unacknowledged")
 
 
 def check(queues, workspace, expire):
@@ -194,7 +241,7 @@ def check(queues, workspace, expire):
         wait_for_log(api, log, '"listening"')
         if not expire:
             delivery(queues, port, workspace, env)
-        queues.hold = True
+        queues.hold = queues.results
         client = HTTPConnection(HOST, port, timeout=10)
         try:
             client.request("GET", "/api/v1/results")

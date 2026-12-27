@@ -115,7 +115,9 @@ curl -fsS -H 'Content-Type: application/json' \
 
 `request_id`는 배포 요청에서는 최상위, 명령 요청에서는 `payload`에 넣습니다. 명령의 `payload` 안에서는 `request_id`를 소문자로 한 번만 지정합니다. 생략 시 상태 변경 명령에 서버가 생성합니다. 직접 지정하면 ASCII 영문·숫자·밑줄·하이픈 1~96자여야 합니다. 전송 결과가 불확실한 요청을 재시도할 때만 같은 ID와 같은 본문을 사용하십시오. CLI에서는 `command`에 `--request_id`를 지정합니다. 서버가 ID를 생성했다면 오류 응답의 `error.request_id`에서 확인할 수 있습니다. Agent의 중복 방지는 최초 처리부터 15일간 유효하고, `latest`는 120일간 수집한 이력에서 중복을 구분합니다. 15일이 지난 뒤에도 새 작업, 새 서명 URL, 변경한 값에는 항상 새 ID를 사용하십시오. `current_status`는 매번 새 상태를 읽습니다.
 
-발행에 성공하면 `success: true`와 `data`가 반환됩니다. `data`에는 `command`, `targeted`, `published`, `deliveries`가 들어갑니다. 요청 ID가 있으면 `request_id`, 배포 요청이면 `release_id`도 포함됩니다. 대상별로 `queue`, `queue_url`과 성공 시 `message_id`, 실패 시 `error`가 있습니다. **하나 이상의 큐에서 발행을 확인하면 202입니다.** `error`가 있는 큐도 응답만 유실됐을 수 있습니다. 부분 실패는 `published < targeted`로 판정하고 각 기기의 최종 성공 여부는 결과 큐에서 확인하십시오.
+발행에 성공하면 `success: true`와 `data`가 반환됩니다. `data`에는 `command`, `targeted`, `published`, `deliveries`가 들어갑니다. 요청 ID가 있으면 `request_id`, 배포 요청이면 `release_id`도 포함됩니다. 대상별로 `queue`, `queue_url`과 성공 시 `message_id`, 실패 시 `error`가 있습니다.
+
+**하나 이상의 큐에서 발행을 확인하면 202입니다.** SQS가 성공 응답을 보내도 메시지 ID가 없거나 공백뿐이면 해당 큐는 `published`에 포함하지 않습니다. 모든 큐의 발행을 확인하지 못하면 502 `PUBLISH_FAILED`를 반환합니다. 응답만 유실됐을 수 있으므로 재시도 전에 요청 ID로 결과를 확인하십시오. 부분 실패는 `published < targeted`로 판정합니다.
 
 ### 결과와 이력
 
@@ -125,7 +127,8 @@ curl -fsS 'http://127.0.0.1:8080/api/v1/results?view=latest'
 curl -fsS 'http://127.0.0.1:8080/api/v1/results?view=history&device_id=pc-001&limit=25&offset=0'
 ```
 
-- 쿼리가 없으면 실제 큐를 읽고 저장을 마친 뒤 수신 확인합니다. 저장이 실패하면 수신 확인을 보류합니다. 보고의 `success`는 필수 불리언입니다. `false`도 유효하며, 누락·`null`을 비롯한 잘못된 보고와 신원 불일치는 `skipped`에 포함하고 소비합니다. 재전달된 결과는 SQS 메시지 ID로 중복을 제거합니다.
+- 쿼리가 없으면 실제 큐를 읽고 저장을 마친 뒤 수신 확인합니다. 저장이 실패하면 수신 확인을 보류합니다. 일괄 삭제 응답에 요청한 항목이 빠지면 서버가 오류를 기록하고 이미 저장한 결과를 반환합니다. 재전달된 결과는 SQS 메시지 ID로 중복을 제거합니다.
+- 보고의 `success`는 필수 불리언입니다. `false`도 유효하며, 누락·`null`을 비롯한 잘못된 보고와 신원 불일치는 `skipped`에 포함하고 소비합니다.
 - `view=latest`는 기기별 최신 보고를, `view=history`는 수집한 보고를 최신순으로 반환합니다. 이 두 요청은 큐를 읽지 않습니다. 쿼리가 있으면 `view`가 필요하며 `device_id`, `limit`(1~1000, 기본 100), `offset`(0 이상)을 함께 사용할 수 있습니다. `more`가 참이면 반환된 수만큼 `offset`을 늘립니다.
 - `data.count`와 `data.reports`를 확인하십시오. 빈 결과는 `.data.reports[]?`로 안전하게 순회할 수 있습니다. 각 보고는 `received_at`, 선택적인 `request_id`, `device_id`, `group`, `command`, `success`, `detail`을 포함합니다. 상태 조회의 `detail`은 JSON 문자열입니다.
 - `latest`는 같은 기기·명령·요청 ID의 지연된 중복 결과가 성공을 덮어쓰지 않게 합니다. 이전 실패 뒤에 성공한 결과는 반영합니다. 같은 ID로 상태를 여러 번 조회하면 가장 최근에 수집한 상태가 표시됩니다.

@@ -10,6 +10,7 @@
 
 #include <boost/json.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <format>
 #include <thread>
@@ -20,7 +21,7 @@ namespace Deploy
 									   std::shared_ptr<Process::IProcessSupervisor> supervisor,
 									   const ServiceSpec& service,
 									   const Health::HealthCheckSpec& health)
-		: installer_(std::move(installer)), supervisor_(std::move(supervisor)), service_(service), health_(health), handle_(std::nullopt), last_detail_()
+		: installer_(std::move(installer)), supervisor_(std::move(supervisor)), service_(service), health_(health), instance_(std::nullopt), last_detail_()
 	{
 	}
 
@@ -28,19 +29,19 @@ namespace Deploy
 
 	auto DeploymentEngine::running(void) -> bool
 	{
-		if (handle_ == std::nullopt || supervisor_ == nullptr)
+		if (instance_ == std::nullopt || supervisor_ == nullptr)
 		{
 			return false;
 		}
 
-		auto status = supervisor_->status(handle_.value());
+		auto status = supervisor_->status(process_handle());
 
 		return status && status.value().state == Process::ProcessState::Running;
 	}
 
 	auto DeploymentEngine::watchdog(std::chrono::steady_clock::time_point now) -> std::expected<std::string, std::string>
 	{
-		if (!handle_ && !restart_pending_)
+		if (!instance_ && !restart_pending_)
 		{
 			return std::string{};
 		}
@@ -52,9 +53,9 @@ namespace Deploy
 		{
 			watchdog_reverted_ = false;
 		}
-		if (handle_)
+		if (instance_)
 		{
-			auto status = supervisor_->status(*handle_);
+			auto status = supervisor_->status(process_handle());
 			if (!status)
 			{
 				return std::unexpected(status.error());
@@ -93,7 +94,7 @@ namespace Deploy
 		auto restarted = restart();
 		if (!restarted)
 		{
-			restart_pending_ = !handle_;
+			restart_pending_ = !instance_;
 			return std::unexpected(restarted.error());
 		}
 		restart_pending_ = false;
@@ -135,7 +136,7 @@ namespace Deploy
 			return std::unexpected(before.error());
 		}
 
-		if (!handle_)
+		if (!instance_)
 		{
 			auto resumed = resume(before->active);
 			if (!resumed)
@@ -162,9 +163,9 @@ namespace Deploy
 		std::error_code error;
 		const auto installed = std::filesystem::is_directory(std::filesystem::symlink_status(installer_->release_directory(release_id), error));
 		const bool replacing_active = source && before->active == release_id;
-		if (installed && before->active == release_id && handle_)
+		if (installed && before->active == release_id && instance_)
 		{
-			auto status = supervisor_->status(*handle_);
+			auto status = supervisor_->status(process_handle());
 			if (!status)
 			{
 				return std::unexpected(status.error());
@@ -359,7 +360,7 @@ namespace Deploy
 		{
 			return complete_activation(current->active, current->restoring);
 		}
-		if (handle_)
+		if (instance_)
 		{
 			return {};
 		}
@@ -374,7 +375,7 @@ namespace Deploy
 			return checkable;
 		}
 
-		if (!handle_)
+		if (!instance_)
 		{
 			auto launched = launch(release_id);
 			if (!launched)
@@ -459,7 +460,7 @@ namespace Deploy
 			return clear_record();
 		}
 
-		handle_ = taken.value();
+		instance_ = *recorded;
 
 		if (recorded.value().release_id == release_id && !recorded->stopping)
 		{
@@ -471,7 +472,7 @@ namespace Deploy
 		auto stopped = stop();
 		if (!stopped)
 		{
-			handle_.reset();
+			instance_.reset();
 			return std::unexpected(std::format("cannot stop the adopted instance of '{}': {}", recorded.value().release_id, stopped.error()));
 		}
 
@@ -482,20 +483,67 @@ namespace Deploy
 
 	auto DeploymentEngine::stop(void) -> std::expected<void, std::string>
 	{
-		if (handle_ == std::nullopt)
+		if (instance_ == std::nullopt)
 		{
 			return {};
 		}
 
-		mark_stopping(true);
-		auto stopped = supervisor_->stop(handle_.value(), service_.stop_timeout);
-		if (!stopped)
+		auto previous = checked_record();
+		if (!previous)
 		{
-			mark_stopping(false);
-			return std::unexpected(stopped.error());
+			return std::unexpected(previous.error());
+		}
+		if (previous->process_id == 0)
+		{
+			auto status = supervisor_->status(process_handle());
+			if (!status || status->state == Process::ProcessState::Unknown)
+			{
+				return std::unexpected(status ? "cannot confirm the running instance" : status.error());
+			}
+			if (status->state == Process::ProcessState::Running)
+			{
+				*previous = *instance_;
+			}
 		}
 
-		handle_ = std::nullopt;
+		const bool mark = previous->process_id > 0 && !previous->stopping;
+		auto failed = [&](const std::string& reason) -> std::expected<void, std::string>
+		{
+			if (mark)
+			{
+				auto current = checked_record();
+				if (!current)
+				{
+					return std::unexpected(std::format("{} (cannot verify the stop marker: {})", reason, current.error()));
+				}
+				if (current->stopping || current->process_id == 0)
+				{
+					auto reverted = write_record(*previous);
+					if (!reverted)
+					{
+						return std::unexpected(std::format("{} (cannot undo the stop marker: {})", reason, reverted.error()));
+					}
+				}
+			}
+			return std::unexpected(reason);
+		};
+		if (mark)
+		{
+			auto marker = *previous;
+			marker.stopping = true;
+			auto written = write_record(marker);
+			if (!written)
+			{
+				return failed(std::format("cannot record the stop: {}", written.error()));
+			}
+		}
+		auto stopped = supervisor_->stop(process_handle(), service_.stop_timeout);
+		if (!stopped)
+		{
+			return failed(stopped.error());
+		}
+
+		instance_ = std::nullopt;
 
 		return clear_record();
 	}
@@ -614,7 +662,7 @@ namespace Deploy
 		}
 
 		const auto& release_id = current.value().active;
-		if (!handle_)
+		if (!instance_)
 		{
 			auto resumed = resume(release_id);
 			if (!resumed)
@@ -760,7 +808,7 @@ namespace Deploy
 			return std::unexpected(started.error());
 		}
 
-		handle_ = *started;
+		instance_ = RuntimeRecord{ release_id, started->id, started->start_token, *identity };
 
 		return {};
 	}
@@ -860,34 +908,39 @@ namespace Deploy
 		return {};
 	}
 
-	auto DeploymentEngine::mark_stopping(bool stopping) -> void
+	auto DeploymentEngine::process_handle(void) const -> Process::ProcessHandle { return { instance_->process_id, instance_->start_token }; }
+
+	auto DeploymentEngine::checked_record(void) -> std::expected<RuntimeRecord, std::string>
 	{
 		auto recorded = record();
-		if (recorded && recorded->process_id == handle_->id)
+		if (recorded && recorded->process_id != 0
+			&& (recorded->process_id != instance_->process_id || recorded->start_token != instance_->start_token || recorded->boot_identity != instance_->boot_identity
+				|| recorded->release_id != instance_->release_id))
 		{
-			recorded->stopping = stopping;
-			(void)write_record(*recorded);
+			return std::unexpected("the runtime record belongs to a different instance");
 		}
+		return recorded;
 	}
 
-	auto DeploymentEngine::make_probe(void) -> std::shared_ptr<Health::IHealthProbe>
+	auto DeploymentEngine::make_probe(std::chrono::steady_clock::time_point deadline) -> std::shared_ptr<Health::IHealthProbe>
 	{
 		if (health_.kind == Health::CheckKind::Process)
 		{
-			if (handle_ == std::nullopt)
+			if (instance_ == std::nullopt)
 			{
 				return nullptr;
 			}
 
-			return std::make_shared<Health::ProcessProbe>(supervisor_, handle_.value());
+			return std::make_shared<Health::ProcessProbe>(supervisor_, process_handle());
 		}
 
-		return std::make_shared<Health::NetworkProbe>(health_);
+		return std::make_shared<Health::NetworkProbe>(health_, deadline);
 	}
 
 	auto DeploymentEngine::await_ready(void) -> std::expected<void, std::string>
 	{
-		auto probe = make_probe();
+		const auto deadline = std::chrono::steady_clock::now() + service_.startup_timeout;
+		auto probe = make_probe(deadline);
 		if (probe == nullptr)
 		{
 			return std::unexpected("cannot build a health probe for the started process");
@@ -898,24 +951,32 @@ namespace Deploy
 
 		Health::HealthChecker checker(spec, probe);
 
-		const auto deadline = std::chrono::steady_clock::now() + service_.startup_timeout;
 		while (std::chrono::steady_clock::now() < deadline)
 		{
-			if (checker.evaluate() == Health::HealthState::Healthy)
+			const auto state = checker.evaluate();
+			if (std::chrono::steady_clock::now() >= deadline)
+			{
+				break;
+			}
+			if (state == Health::HealthState::Healthy)
 			{
 				if (!running())
 				{
 					return std::unexpected("the service exited before readiness was confirmed");
 				}
+				if (std::chrono::steady_clock::now() >= deadline)
+				{
+					break;
+				}
 				return {};
 			}
 
-			if (checker.state() == Health::HealthState::Unhealthy)
+			if (state == Health::HealthState::Unhealthy)
 			{
 				return std::unexpected(checker.last_error().value_or("health check failed"));
 			}
 
-			std::this_thread::sleep_for(spec.interval);
+			std::this_thread::sleep_until(std::min(deadline, std::chrono::steady_clock::now() + spec.interval));
 		}
 
 		return std::unexpected(

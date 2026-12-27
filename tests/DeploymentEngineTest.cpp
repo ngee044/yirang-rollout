@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "LoopbackListener.h"
 #include "TemporaryDirectory.h"
 
 #include "DeploymentEngine.h"
@@ -11,6 +12,7 @@
 
 #include <boost/json.hpp>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -1908,6 +1910,177 @@ TEST(DeploymentEngineTest, FailedStopLeavesTheInstanceAdoptable)
 	EXPECT_TRUE(resumed.supervisor->stopped().empty());
 	EXPECT_TRUE(resumed.supervisor->started().empty());
 	EXPECT_TRUE(resumed.engine->running());
+}
+
+TEST(DeploymentEngineTest, StopRecordFailureKeepsTheActiveServiceRunning)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	ASSERT_TRUE(fixture.engine->apply("v1", tree.stage("v1")).has_value());
+	const auto original = read_record(tree);
+	const auto blocked = tree.path("service/runtime.json.tmp");
+	ASSERT_TRUE(std::filesystem::create_directory(blocked));
+	EXPECT_FALSE(fixture.engine->apply("v2", tree.stage("v2")).has_value());
+	EXPECT_TRUE(fixture.engine->running());
+	EXPECT_TRUE(fixture.supervisor->stopped().empty());
+	EXPECT_EQ(fixture.supervisor->started().size(), 1u);
+	EXPECT_EQ(fixture.installer->state()->active, "v1");
+	ASSERT_TRUE(std::filesystem::exists(record_path(tree)));
+	EXPECT_EQ(read_record(tree), original);
+	ASSERT_TRUE(std::filesystem::remove(blocked));
+	EXPECT_TRUE(fixture.engine->apply("v2", tree.stage("v2")).has_value());
+	EXPECT_EQ(fixture.installer->state()->active, "v2");
+}
+
+TEST(DeploymentEngineTest, StopRejectsAnUnverifiedRecordWithoutOverwritingIt)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	ASSERT_TRUE(fixture.engine->apply("v1", tree.stage("v1")).has_value());
+	const auto original = read_record(tree);
+	auto changed = original;
+	changed["start_token"] = 77;
+	write_record(tree, changed);
+	EXPECT_FALSE(fixture.engine->stop().has_value());
+	EXPECT_TRUE(fixture.engine->running());
+	EXPECT_TRUE(fixture.supervisor->stopped().empty());
+	ASSERT_TRUE(std::filesystem::exists(record_path(tree)));
+	EXPECT_EQ(read_record(tree), changed);
+	write_record(tree, original);
+	EXPECT_TRUE(fixture.engine->stop().has_value());
+}
+
+TEST(DeploymentEngineTest, StopReportsFailureToUndoTheStoppingMarker)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	ASSERT_TRUE(fixture.engine->apply("v1", tree.stage("v1")).has_value());
+	fixture.supervisor->on_stop([&](void) { std::filesystem::create_directory(tree.path("service/runtime.json.tmp")); });
+	fixture.supervisor->fail_stop();
+	auto result = fixture.engine->stop();
+	ASSERT_FALSE(result.has_value());
+	EXPECT_TRUE(result.error().contains("stop refused"));
+	EXPECT_TRUE(result.error().contains("runtime.json"));
+	EXPECT_TRUE(fixture.engine->running());
+}
+
+TEST(DeploymentEngineTest, StopRestoresTheMissingRecordWhenTheVerifiedInstanceCannotStop)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	ASSERT_TRUE(fixture.engine->apply("v1", tree.stage("v1")).has_value());
+	const auto original = read_record(tree);
+	std::filesystem::remove(record_path(tree));
+	fixture.supervisor->fail_stop();
+	EXPECT_FALSE(fixture.engine->stop().has_value());
+	ASSERT_TRUE(std::filesystem::exists(record_path(tree)));
+	EXPECT_EQ(read_record(tree), original);
+	auto resumed = make_fixture(tree);
+	resumed.supervisor->already_running(1, 1001);
+	EXPECT_TRUE(resumed.engine->start_active().has_value());
+	EXPECT_TRUE(resumed.supervisor->started().empty());
+}
+
+TEST(DeploymentEngineTest, StopRetryPreservesAnInterruptedStopOnFailure)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	ASSERT_TRUE(fixture.engine->apply("v1", tree.stage("v1")).has_value());
+	auto interrupted = read_record(tree);
+	interrupted["stopping"] = true;
+	write_record(tree, interrupted);
+	auto resumed = make_fixture(tree);
+	resumed.supervisor->already_running(1, 1001);
+	resumed.supervisor->fail_stop();
+	EXPECT_FALSE(resumed.engine->start_active().has_value());
+	EXPECT_EQ(read_record(tree), interrupted);
+	EXPECT_FALSE(resumed.engine->start_active().has_value());
+	EXPECT_EQ(resumed.supervisor->stopped().size(), 2u);
+	EXPECT_TRUE(resumed.supervisor->started().empty());
+}
+
+#ifndef _WIN32
+TEST(DeploymentEngineTest, StopRecordSyncFailureDoesNotLeaveAStopRequest)
+{
+	if (!deletion_is_enforced())
+	{
+		GTEST_SKIP() << "this filesystem does not enforce directory permissions";
+	}
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	ASSERT_TRUE(fixture.engine->apply("v1", tree.stage("v1")).has_value());
+	const auto original = read_record(tree);
+	std::filesystem::permissions(tree.service_root(), std::filesystem::perms::owner_write | std::filesystem::perms::owner_exec);
+	auto stopped = fixture.engine->stop();
+	std::filesystem::permissions(tree.service_root(), std::filesystem::perms::owner_all);
+	ASSERT_FALSE(stopped.has_value());
+	EXPECT_TRUE(stopped.error().contains("sync directory"));
+	EXPECT_TRUE(fixture.engine->running());
+	EXPECT_TRUE(fixture.supervisor->stopped().empty());
+	EXPECT_EQ(read_record(tree), original);
+}
+#endif
+
+TEST(DeploymentEngineTest, ReadinessIntervalCannotExtendStartupTimeout)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	ServiceSpec service;
+	service.executable = "app.exe";
+	service.startup_timeout = std::chrono::seconds(1);
+	Health::HealthCheckSpec health;
+	health.success_threshold = 2;
+	health.interval = std::chrono::seconds(4);
+	DeploymentEngine engine(fixture.installer, fixture.supervisor, service, health);
+	const auto started = std::chrono::steady_clock::now();
+	auto result = engine.apply("v1", tree.stage("v1"));
+	const auto elapsed = std::chrono::steady_clock::now() - started;
+	ASSERT_FALSE(result.has_value());
+	EXPECT_TRUE(result.error().contains("readiness not confirmed"));
+	EXPECT_LT(elapsed, std::chrono::seconds(3));
+	EXPECT_FALSE(engine.running());
+}
+
+TEST(DeploymentEngineTest, LateHttpSuccessCannotConfirmReadiness)
+{
+	TemporaryTree tree;
+	auto fixture = make_fixture(tree);
+	ServiceSpec service;
+	service.executable = "app.exe";
+	service.startup_timeout = std::chrono::seconds(1);
+	TestSupport::LoopbackListener listener;
+	Health::HealthCheckSpec health;
+	health.kind = Health::CheckKind::Http;
+	health.port = listener.port();
+	health.timeout = std::chrono::seconds(5);
+	DeploymentEngine engine(fixture.installer, fixture.supervisor, service, health);
+	bool received = false;
+	std::thread server(
+		[&](void)
+		{
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+			while (std::chrono::steady_clock::now() < deadline)
+			{
+				const auto client = listener.next();
+				if (client != TestSupport::kInvalidSocket)
+				{
+					char buffer[1024]{};
+					received = ::recv(client, buffer, sizeof(buffer), 0) > 0;
+					std::this_thread::sleep_for(std::chrono::seconds(3));
+					TestSupport::send_response(client, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+					TestSupport::close_socket(client);
+					return;
+				}
+			}
+		});
+	const auto started = std::chrono::steady_clock::now();
+	auto result = engine.apply("v1", tree.stage("v1"));
+	const auto elapsed = std::chrono::steady_clock::now() - started;
+	server.join();
+	ASSERT_TRUE(received);
+	EXPECT_FALSE(result.has_value());
+	EXPECT_LT(elapsed, std::chrono::milliseconds(2500));
+	EXPECT_FALSE(engine.running());
 }
 
 #ifndef _WIN32

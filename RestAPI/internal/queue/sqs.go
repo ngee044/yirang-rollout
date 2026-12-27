@@ -38,6 +38,9 @@ func (q *SQS) Send(ctx context.Context, queueURL, body string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if out == nil || strings.TrimSpace(aws.ToString(out.MessageId)) == "" {
+		return "", fmt.Errorf("SQS did not confirm the message ID")
+	}
 	return aws.ToString(out.MessageId), nil
 }
 
@@ -85,7 +88,19 @@ func (q *SQS) Delete(ctx context.Context, queueURL string, messages []Message) e
 		return err
 	}
 
+	if out == nil {
+		return fmt.Errorf("SQS did not return a delete result")
+	}
 	if len(out.Failed) == 0 {
+		confirmed := make(map[string]bool, len(out.Successful))
+		for _, entry := range out.Successful {
+			confirmed[aws.ToString(entry.Id)] = true
+		}
+		for _, entry := range entries {
+			if !confirmed[aws.ToString(entry.Id)] {
+				return fmt.Errorf("SQS did not confirm delete entry %s", aws.ToString(entry.Id))
+			}
+		}
 		return nil
 	}
 

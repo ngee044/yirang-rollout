@@ -50,7 +50,7 @@ namespace Deploy
 		auto launch(const std::string& release_id) -> std::expected<void, std::string>;
 		auto complete_activation(const std::string& release_id, bool restoring = false) -> std::expected<void, std::string>;
 		auto await_ready(void) -> std::expected<void, std::string>;
-		auto make_probe(void) -> std::shared_ptr<Health::IHealthProbe>;
+		auto make_probe(std::chrono::steady_clock::time_point deadline) -> std::shared_ptr<Health::IHealthProbe>;
 
 		auto restore_previous(void) -> std::expected<std::string, std::string>;
 		auto recover(const std::string& reason) -> std::expected<void, std::string>;
@@ -62,7 +62,8 @@ namespace Deploy
 		auto unreadable_record(const std::string& reason) -> std::expected<RuntimeRecord, std::string>;
 		auto write_record(const RuntimeRecord& next) const -> std::expected<void, std::string>;
 		auto clear_record(void) const -> std::expected<void, std::string>;
-		auto mark_stopping(bool stopping) -> void;
+		auto process_handle(void) const -> Process::ProcessHandle;
+		auto checked_record(void) -> std::expected<RuntimeRecord, std::string>;
 
 		std::shared_ptr<Install::ReleaseInstaller> installer_;
 		std::shared_ptr<Process::IProcessSupervisor> supervisor_;
@@ -70,7 +71,7 @@ namespace Deploy
 		ServiceSpec service_;
 		Health::HealthCheckSpec health_;
 
-		std::optional<Process::ProcessHandle> handle_;
+		std::optional<RuntimeRecord> instance_;
 
 		std::string last_detail_;
 		std::deque<std::chrono::steady_clock::time_point> restarts_;

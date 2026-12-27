@@ -2,6 +2,7 @@
 
 #include <curl/curl.h>
 
+#include <algorithm>
 #include <format>
 #include <mutex>
 #include <string>
@@ -19,7 +20,10 @@ namespace Health
 		auto append_body(char* data, size_t size, size_t count, void* user) -> size_t
 		{
 			const size_t length = size * count;
-			static_cast<std::string*>(user)->append(data, length);
+			if (user != nullptr)
+			{
+				static_cast<std::string*>(user)->append(data, length);
+			}
 
 			return length;
 		}
@@ -35,7 +39,10 @@ namespace Health
 		}
 	}
 
-	NetworkProbe::NetworkProbe(const HealthCheckSpec& spec) : spec_(spec) { ensure_global_initialised(); }
+	NetworkProbe::NetworkProbe(const HealthCheckSpec& spec, std::chrono::steady_clock::time_point deadline) : spec_(spec), deadline_(deadline)
+	{
+		ensure_global_initialised();
+	}
 
 	auto NetworkProbe::validate(const HealthCheckSpec& spec) -> std::expected<void, std::string>
 	{
@@ -55,20 +62,30 @@ namespace Health
 			return valid;
 		}
 
+		auto timeout = spec_.timeout;
+		if (deadline_ != std::chrono::steady_clock::time_point::max())
+		{
+			const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline_ - std::chrono::steady_clock::now());
+			if (remaining <= std::chrono::milliseconds::zero())
+			{
+				return std::unexpected("readiness deadline expired");
+			}
+			timeout = std::min(timeout, remaining);
+		}
 		if (spec_.kind == CheckKind::Tcp)
 		{
-			return probe_tcp();
+			return probe_tcp(static_cast<long>(timeout.count()));
 		}
 
 		if (spec_.kind == CheckKind::Http)
 		{
-			return probe_http();
+			return probe_http(static_cast<long>(timeout.count()));
 		}
 
 		return std::unexpected("NetworkProbe supports tcp and http checks only");
 	}
 
-	auto NetworkProbe::probe_tcp(void) -> std::expected<void, std::string>
+	auto NetworkProbe::probe_tcp(long timeout_ms) -> std::expected<void, std::string>
 	{
 		CURL* handle = curl_easy_init();
 		if (handle == nullptr)
@@ -80,7 +97,7 @@ namespace Health
 
 		curl_easy_setopt(handle, CURLOPT_URL, url.c_str());
 		curl_easy_setopt(handle, CURLOPT_CONNECT_ONLY, 1L);
-		curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(spec_.timeout.count()));
+		curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, timeout_ms);
 		curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
 		curl_easy_setopt(handle, CURLOPT_PROXY, "");
 
@@ -95,7 +112,7 @@ namespace Health
 		return {};
 	}
 
-	auto NetworkProbe::probe_http(void) -> std::expected<void, std::string>
+	auto NetworkProbe::probe_http(long timeout_ms) -> std::expected<void, std::string>
 	{
 		CURL* handle = curl_easy_init();
 		if (handle == nullptr)
@@ -104,15 +121,16 @@ namespace Health
 		}
 
 		const std::string url = std::format("http://{}:{}{}", spec_.host, spec_.port, normalise_path(spec_.path));
+		const auto endpoint = url.substr(0, url.find_first_of("?#"));
 		std::string body;
 
 		curl_easy_setopt(handle, CURLOPT_URL, url.c_str());
-		curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, static_cast<long>(spec_.timeout.count()));
-		curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(spec_.timeout.count()));
+		curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, timeout_ms);
+		curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, timeout_ms);
 		curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
 		curl_easy_setopt(handle, CURLOPT_PROXY, "");
 		curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, append_body);
-		curl_easy_setopt(handle, CURLOPT_WRITEDATA, &body);
+		curl_easy_setopt(handle, CURLOPT_WRITEDATA, spec_.expected_body.empty() ? nullptr : &body);
 
 		const CURLcode code = curl_easy_perform(handle);
 		if (code != CURLE_OK)
@@ -120,7 +138,7 @@ namespace Health
 			const std::string reason = curl_easy_strerror(code);
 			curl_easy_cleanup(handle);
 
-			return std::unexpected(std::format("cannot request {} — {}", url, reason));
+			return std::unexpected(std::format("cannot request {} — {}", endpoint, reason));
 		}
 
 		long response_code = 0;
@@ -129,12 +147,12 @@ namespace Health
 
 		if (response_code != static_cast<long>(spec_.expected_status))
 		{
-			return std::unexpected(std::format("unexpected status from {} — got {}, expected {}", url, response_code, spec_.expected_status));
+			return std::unexpected(std::format("unexpected status from {} — got {}, expected {}", endpoint, response_code, spec_.expected_status));
 		}
 
 		if (!spec_.expected_body.empty() && body.find(spec_.expected_body) == std::string::npos)
 		{
-			return std::unexpected(std::format("response body from {} does not contain '{}'", url, spec_.expected_body));
+			return std::unexpected(std::format("response body from {} does not contain the expected text", endpoint));
 		}
 
 		return {};
