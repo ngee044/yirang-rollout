@@ -225,7 +225,7 @@ TEST(HealthCheckerTest, HttpProbeChecksStatusCode)
 	HealthCheckSpec spec;
 	spec.kind = CheckKind::Http;
 	spec.port = server.port();
-	spec.path = "/healthz";
+	spec.path = "/healthz?token=test-value";
 	spec.expected_status = 200;
 	spec.timeout = std::chrono::milliseconds(2000);
 
@@ -237,6 +237,7 @@ TEST(HealthCheckerTest, HttpProbeChecksStatusCode)
 	const auto result = mismatched.probe();
 	ASSERT_FALSE(result.has_value());
 	EXPECT_NE(result.error().find("unexpected status"), std::string::npos);
+	EXPECT_FALSE(result.error().contains("test-value"));
 }
 
 TEST(HealthCheckerTest, HttpProbeChecksBodyPattern)

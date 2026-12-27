@@ -502,6 +502,9 @@ TEST(DeployCliTest, RequestIdIsRefusedForRequestsThatCannotBeRepeated)
 TEST(DeployCliTest, RejectsMalformedPublicationResponses)
 {
 	for (const auto& body : { R"({"success":true})", R"({"success":true,"data":{"targeted":1,"published":1,"deliveries":[{"error":"denied"}]}})",
+							  R"({"success":true,"data":{"targeted":1,"published":1,"deliveries":[{"queue":"pc"}]}})",
+							  R"({"success":true,"data":{"targeted":1,"published":1,"deliveries":[{"message_id":" "}]}})",
+							  R"({"success":true,"data":{"targeted":1,"published":1,"deliveries":[{"message_id":15}]}})",
 							  R"({"success":true,"data":{"targeted":2,"published":2,"deliveries":[{}]}})" })
 	{
 		PublicationServer server(body);

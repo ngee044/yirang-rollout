@@ -197,6 +197,11 @@ namespace DeployCli
 				}
 				if (error == nullptr || error->as_string().empty())
 				{
+					const auto* id = delivery.as_object().if_contains("message_id");
+					if (id == nullptr || !id->is_string() || id->as_string().find_first_not_of(" \t\r\n") == boost::json::string::npos)
+					{
+						return std::unexpected("invalid publication response: missing message ID for a successful delivery");
+					}
 					++successful;
 				}
 			}

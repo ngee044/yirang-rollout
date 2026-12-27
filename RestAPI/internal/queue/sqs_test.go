@@ -13,10 +13,12 @@ import (
 
 type fakeAPI struct {
 	sendInput   *sqs.SendMessageInput
+	sendOutput  *sqs.SendMessageOutput
 	sendErr     error
 	received    []types.Message
 	receiveIn   *sqs.ReceiveMessageInput
 	deleteIn    *sqs.DeleteMessageBatchInput
+	deleted     []types.DeleteMessageBatchResultEntry
 	deleteFails []types.BatchResultErrorEntry
 }
 
@@ -25,7 +27,7 @@ func (f *fakeAPI) SendMessage(_ context.Context, in *sqs.SendMessageInput, _ ...
 	if f.sendErr != nil {
 		return nil, f.sendErr
 	}
-	return &sqs.SendMessageOutput{MessageId: aws.String("msg-1")}, nil
+	return f.sendOutput, nil
 }
 
 func (f *fakeAPI) ReceiveMessage(_ context.Context, in *sqs.ReceiveMessageInput, _ ...func(*sqs.Options)) (*sqs.ReceiveMessageOutput, error) {
@@ -35,11 +37,11 @@ func (f *fakeAPI) ReceiveMessage(_ context.Context, in *sqs.ReceiveMessageInput,
 
 func (f *fakeAPI) DeleteMessageBatch(_ context.Context, in *sqs.DeleteMessageBatchInput, _ ...func(*sqs.Options)) (*sqs.DeleteMessageBatchOutput, error) {
 	f.deleteIn = in
-	return &sqs.DeleteMessageBatchOutput{Failed: f.deleteFails}, nil
+	return &sqs.DeleteMessageBatchOutput{Successful: f.deleted, Failed: f.deleteFails}, nil
 }
 
 func TestSendPassesQueueURLAndBody(t *testing.T) {
-	fake := &fakeAPI{}
+	fake := &fakeAPI{sendOutput: &sqs.SendMessageOutput{MessageId: aws.String("msg-1")}}
 
 	id, err := NewSQS(fake).Send(context.Background(), "https://sqs.test/q", `{"command":"current_status"}`)
 	if err != nil {
@@ -54,6 +56,17 @@ func TestSendPassesQueueURLAndBody(t *testing.T) {
 	}
 	if aws.ToString(fake.sendInput.MessageBody) != `{"command":"current_status"}` {
 		t.Errorf("body = %q", aws.ToString(fake.sendInput.MessageBody))
+	}
+}
+
+func TestSendRequiresConfirmation(t *testing.T) {
+	for _, out := range []*sqs.SendMessageOutput{
+		{}, {MessageId: aws.String("")}, {MessageId: aws.String(" \t")}, nil,
+	} {
+		id, err := NewSQS(&fakeAPI{sendOutput: out}).Send(context.Background(), "https://sqs.test/q", "{}")
+		if err == nil || id != "" {
+			t.Errorf("unconfirmed response %+v returned id %q and error %v", out, id, err)
+		}
 	}
 }
 
@@ -94,7 +107,9 @@ func TestReceiveDoesNotAcknowledge(t *testing.T) {
 }
 
 func TestDeleteBatchesEveryHandle(t *testing.T) {
-	fake := &fakeAPI{}
+	fake := &fakeAPI{deleted: []types.DeleteMessageBatchResultEntry{
+		{Id: aws.String("2")}, {Id: aws.String("0")}, {Id: aws.String("1")},
+	}}
 	messages := []Message{{ReceiptHandle: "h1"}, {ReceiptHandle: "h2"}, {ReceiptHandle: "h3"}}
 
 	if err := NewSQS(fake).Delete(context.Background(), "https://sqs.test/q", messages); err != nil {
@@ -111,6 +126,21 @@ func TestDeleteBatchesEveryHandle(t *testing.T) {
 			t.Fatalf("batch entry id %q is duplicated, SQS would reject the request", aws.ToString(entry.Id))
 		}
 		seen[aws.ToString(entry.Id)] = true
+	}
+}
+
+func TestDeleteRequiresConfirmationForEachEntry(t *testing.T) {
+	for _, deleted := range [][]types.DeleteMessageBatchResultEntry{
+		nil,
+		{{Id: aws.String("0")}},
+		{{Id: aws.String("0")}, {Id: aws.String("0")}},
+		{{Id: aws.String("0")}, {Id: aws.String("2")}},
+	} {
+		messages := []Message{{ReceiptHandle: "h1"}, {ReceiptHandle: "h2"}}
+		err := NewSQS(&fakeAPI{deleted: deleted}).Delete(context.Background(), "https://sqs.test/q", messages)
+		if err == nil {
+			t.Errorf("unconfirmed batch reported as deleted: %+v", deleted)
+		}
 	}
 }
 

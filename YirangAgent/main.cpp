@@ -207,6 +207,10 @@ static auto run_agent(int32_t argc, char* argv[], bool as_service = false) -> in
 		auto registered = consumer.handler(
 			[service](const std::string& body) -> std::expected<void, std::string>
 			{
+				if (stopping.load())
+				{
+					return std::unexpected("agent is stopping");
+				}
 				auto handled = service->handle(body);
 #ifdef _WIN32
 				service_progress();

@@ -4,6 +4,7 @@
 #include "SqsMessagePublisher.h"
 #include "LoopbackListener.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <format>
@@ -160,30 +161,34 @@ TEST(MessagingIntegrationTest, PublishedMessageReachesConsumer)
 	options.secret_key = "test";
 	options.wait_time_seconds = 5;
 
-	std::string received;
+	const auto message = std::format(R"({{"command":"current_status","payload":{{"request_id":"{}"}}}})", std::chrono::steady_clock::now().time_since_epoch().count());
+	std::atomic<bool> received{ false };
 	SqsMessageConsumer consumer(options);
 	ASSERT_TRUE(consumer
 					.handler(
-						[&received](const std::string& body) -> std::expected<void, std::string>
+						[&message, &received](const std::string& body) -> std::expected<void, std::string>
 						{
-							received = body;
+							if (body == message)
+							{
+								received.store(true);
+							}
 							return {};
 						})
 					.has_value());
 	ASSERT_TRUE(consumer.start().has_value());
 
 	SqsMessagePublisher publisher(options);
-	const auto sent = publisher.send(queue_url, R"({"command":"current_status","payload":{}})");
+	const auto sent = publisher.send(queue_url, message);
 	ASSERT_TRUE(sent.has_value()) << (sent.has_value() ? "" : sent.error());
 
-	for (int attempt = 0; attempt < 100 && received.empty(); ++attempt)
+	for (int attempt = 0; attempt < 100 && !received.load(); ++attempt)
 	{
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
 
 	consumer.stop();
 
-	EXPECT_NE(received.find("current_status"), std::string::npos);
+	EXPECT_TRUE(received.load());
 }
 
 TEST(MessagingTest, TlsVerificationIsOptOutOnly)
