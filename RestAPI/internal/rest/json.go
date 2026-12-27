@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/hyunkyu/yirang-rollout/RestAPI/internal/apierr"
 )
@@ -22,8 +23,9 @@ type envelope struct {
 }
 
 type errorBody struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	RequestID string `json:"request_id,omitempty"`
 }
 
 func decodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
@@ -49,6 +51,9 @@ func decodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
 			return value, decodeError(err)
 		}
 		return value, apierr.BadRequest("request body must contain exactly one JSON object")
+	}
+	if !utf8.Valid(body.Bytes()) {
+		return value, apierr.BadRequest("request body must be encoded as UTF-8")
 	}
 
 	return value, checkRequestFields(body.Bytes())
@@ -144,6 +149,6 @@ func writeError(logger *slog.Logger, w http.ResponseWriter, r *http.Request, err
 
 	writeJSON(logger, w, apiError.Status, envelope{
 		Success: false,
-		Error:   &errorBody{Code: apiError.Code, Message: apiError.ClientMessage()},
+		Error:   &errorBody{Code: apiError.Code, Message: apiError.ClientMessage(), RequestID: apiError.RequestID},
 	})
 }

@@ -11,6 +11,7 @@
 namespace Process
 {
 	inline constexpr auto kRecordedProcessGone = "process is gone or is not the recorded instance";
+	inline constexpr auto kRecordedDescendantsLeft = "the recorded process group still has descendants";
 
 	struct ProcessHandle
 	{

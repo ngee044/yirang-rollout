@@ -312,7 +312,7 @@ namespace Process
 				}
 				if (*group)
 				{
-					return std::unexpected("the recorded process group still has descendants");
+					return std::unexpected(kRecordedDescendantsLeft);
 				}
 				return std::unexpected(kRecordedProcessGone);
 			}

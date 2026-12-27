@@ -71,10 +71,12 @@ namespace YirangAgent
 		auto load(void) -> void;
 		auto parse(const Utilities::ArgumentParser& arguments) -> void;
 		auto validate_configuration(void) -> void;
+		auto validate_values(void) const -> std::expected<void, std::string>;
 
 		std::string root_path_;
 		std::string config_path_;
 		std::expected<void, std::string> loaded_;
+		std::string load_warning_;
 		std::string main_title_;
 
 		int write_file_log_;

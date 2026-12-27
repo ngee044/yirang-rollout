@@ -5,6 +5,7 @@
 
 #include "Configurations.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -74,6 +75,36 @@ TEST(ConfigurationsTest, MissingFileFallsBackToDefaults)
 	EXPECT_EQ(configurations.s3_region(), "us-east-1");
 	EXPECT_TRUE(configurations.queue_url().empty());
 	EXPECT_TRUE(configurations.s3_bucket().empty());
+}
+
+TEST(ConfigurationsTest, UnavailableFileIsNamedInTheFailureWithoutCreatingItsFolder)
+{
+	const TestSupport::TemporaryDirectory tree;
+	const auto absent = tree.path("typo/agent.json");
+	const auto unreadable = tree.write("agent.json", R"({"device_id":"pc-001","queue_url":"q","s3_bucket":"b","version_root":"/data/versions"})");
+	std::filesystem::permissions(unreadable, std::filesystem::perms::none);
+
+	const auto folder = tree.path("folder.json");
+	std::filesystem::create_directory(folder);
+
+	std::vector<std::string> paths{ absent, folder };
+	if (!std::ifstream(unreadable).is_open())
+	{
+		paths.push_back(unreadable);
+	}
+	for (const auto& path : paths)
+	{
+		ArgumentFixture arguments({ "--config_path", path });
+		const Configurations configurations(arguments.parser());
+		const auto required = configurations.validate_required();
+		ASSERT_FALSE(required.has_value());
+		EXPECT_TRUE(required.error().starts_with("device_id is required (")) << required.error();
+		EXPECT_TRUE(required.error().contains(path)) << required.error();
+	}
+	EXPECT_FALSE(std::filesystem::exists(tree.path("typo"))) << "잘못 적은 경로에 폴더를 만들었다";
+
+	ArgumentFixture arguments({ "--config_path", absent, "--device_id", "pc-001", "--queue_url", "q", "--s3_bucket", "b", "--version_root", tree.path("versions") });
+	EXPECT_TRUE(Configurations(arguments.parser()).validate_required().has_value()) << "인자만으로 완성한 설정은 계속 허용해야 한다";
 }
 
 TEST(ConfigurationsTest, MalformedJsonKeepsDefaults)
@@ -488,6 +519,52 @@ TEST(LoggingTest, RetentionUsesFileClockAndOnlyMatchingApplicationLogs)
 	EXPECT_FALSE(std::filesystem::exists(expired));
 	EXPECT_EQ(tree.read("other_2002-02-02.log"), "foreign");
 	EXPECT_EQ(tree.read("test_notes.log"), "notes");
+}
+
+TEST(LoggingTest, UnavailableLogDirectoryIsReportedOnceWithoutTerminatingTheProcess)
+{
+	TestSupport::TemporaryDirectory tree;
+	tree.write("blocked", "not a directory");
+	auto& logger = Utilities::Logger::handle();
+	const auto original = logger.log_root();
+	const auto console = logger.console_mode();
+	const auto file = logger.file_mode();
+	logger.console_mode(Utilities::LogTypes::Information);
+	const auto record = [&](const std::string& folder, Utilities::LogTypes file_level = Utilities::LogTypes::Information)
+	{
+		logger.log_root(folder);
+		logger.file_mode(file_level);
+		testing::internal::CaptureStdout();
+		testing::internal::CaptureStderr();
+		logger.start("test");
+		logger.write(Utilities::LogTypes::Information, "message");
+		logger.stop();
+		testing::internal::GetCapturedStdout();
+		return testing::internal::GetCapturedStderr();
+	};
+	const auto missing_folder = record(tree.path("blocked") + "/logs/");
+	const auto recovered = record(tree.path("logs") + "/");
+	const std::filesystem::directory_iterator created(tree.path("logs"));
+	const auto log_file = created == std::filesystem::directory_iterator{} ? std::filesystem::path(tree.path("logs/none")) : created->path();
+	std::filesystem::remove(log_file);
+	std::filesystem::create_directory(log_file);
+	const auto unwritable_file = record(tree.path("logs") + "/");
+	std::filesystem::remove(log_file);
+	const auto recovered_again = record(tree.path("logs") + "/");
+	const auto console_only_message = record(tree.path("blocked") + "/logs/", Utilities::LogTypes::Error);
+	logger.log_root(original);
+	logger.console_mode(console);
+	logger.file_mode(file);
+
+	for (const auto& notice : { missing_folder, unwritable_file, console_only_message })
+	{
+		EXPECT_TRUE(notice.starts_with("cannot write log file: ")) << notice;
+		EXPECT_EQ(std::count(notice.begin(), notice.end(), '\n'), 1);
+	}
+	EXPECT_EQ(recovered, "");
+	EXPECT_EQ(recovered_again, "");
+	EXPECT_EQ(log_file.extension(), ".log");
+	EXPECT_EQ(tree.read("blocked"), "not a directory");
 }
 
 TEST(ConfigurationsTest, RejectsTruncatedOrMistypedConfigurationBeforeStorageAccess)

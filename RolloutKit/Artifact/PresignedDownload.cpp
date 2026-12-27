@@ -169,7 +169,7 @@ namespace Artifact
 		curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 0L);
 		curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
 		curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 5L);
-		curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 75L);
+		curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 300L);
 		curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, options_.allow_insecure_tls ? 0L : 1L);
 		curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYHOST, options_.allow_insecure_tls ? 0L : 2L);
 		curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_file);

@@ -34,5 +34,7 @@ namespace Deploy
 		uint64_t start_token{ 0 };
 
 		std::string boot_identity;
+
+		bool stopping{ false };
 	};
 }

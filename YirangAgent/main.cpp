@@ -84,7 +84,7 @@ namespace
 					: (configurations.health_kind() == "tcp") ? Health::CheckKind::Tcp
 															  : Health::CheckKind::Process;
 		spec.host = configurations.health_host();
-		spec.port = (uint16_t)configurations.health_port();
+		spec.port = configurations.health_port();
 		spec.path = configurations.health_path();
 		spec.expected_status = configurations.health_expected_status();
 		spec.timeout = std::chrono::milliseconds(configurations.health_timeout_ms());

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "TemporaryDirectory.h"
+#include "DirectorySwap.h"
 #include "FileSync.h"
 #include "ReleasePath.h"
 
@@ -329,25 +330,66 @@ TEST(ReleaseInstallerTest, ReinstallKeepsTheInstalledReleaseWhenTheSwapCannotSta
 
 	ASSERT_TRUE(installer.install("rel_1", tree.cache_directory("rel_1")).has_value());
 
-	const auto retired = retired_directory(installer, "rel_1");
-	std::filesystem::create_directories(retired);
-	std::ofstream(retired / "leftover.txt") << "leftover";
+	tree.stage("rel_1", "app.exe", "second");
+	ASSERT_TRUE(installer.stage("rel_1", tree.cache_directory("rel_1")).has_value());
 
+	const auto releases = std::filesystem::path(installer.release_directory("rel_1")).parent_path();
 	std::error_code ignored;
-	std::filesystem::permissions(retired, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec, ignored);
+	std::filesystem::permissions(releases, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec, ignored);
+	const auto published = Storage::publish_directory(releases, "rel_1");
+	std::filesystem::permissions(releases, std::filesystem::perms::owner_all, std::filesystem::perm_options::add, ignored);
 
+	ASSERT_FALSE(published.has_value());
+	EXPECT_EQ(read_file((releases / "rel_1" / "app.exe").string()), "first");
+	ASSERT_TRUE(installer.recover_interrupted().has_value());
+	EXPECT_FALSE(std::filesystem::exists(releases / ".staging-rel_1"));
+}
+
+TEST(ReleaseInstallerTest, UndeletableLeftoversDoNotBlockRecoveryOrInstallation)
+{
+	if (!deletion_is_enforced())
+	{
+		GTEST_SKIP() << "this filesystem does not enforce directory write permission";
+	}
+
+	TemporaryTree tree;
+	tree.stage("rel_1", "app.exe", "first");
+	auto installer = make_installer(tree);
+	ASSERT_TRUE(installer.install("rel_1", tree.cache_directory("rel_1")).has_value());
+	const auto releases = std::filesystem::path(installer.release_directory("rel_1")).parent_path();
+	const auto each_internal = [&](std::filesystem::perms permissions)
+	{
+		size_t count = 0;
+		for (const auto& entry : std::filesystem::directory_iterator(releases))
+		{
+			if (Storage::is_internal_name(entry.path().filename().string()))
+			{
+				std::filesystem::permissions(entry.path(), permissions);
+				++count;
+			}
+		}
+		return count;
+	};
+	for (const auto* name : { ".retired-rel_1", ".staging-rel_1", ".staging-discard-1" })
+	{
+		tree.write(std::string("service/releases/") + name + "/leftover.txt", "leftover");
+	}
+	each_internal(std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+
+	const auto recovered = installer.recover_interrupted();
 	tree.stage("rel_1", "app.exe", "second");
 	const auto reinstalled = installer.install("rel_1", tree.cache_directory("rel_1"));
+	const auto retired = std::filesystem::exists(releases / ".retired-rel_1");
+	const auto remaining = each_internal(std::filesystem::perms::owner_all);
 
-	std::filesystem::permissions(retired, std::filesystem::perms::owner_all, std::filesystem::perm_options::add, ignored);
-
-	ASSERT_FALSE(reinstalled.has_value());
-	EXPECT_EQ(read_file((std::filesystem::path(installer.release_directory("rel_1")) / "app.exe").string()), "first");
-
-	for (const auto& entry : std::filesystem::directory_iterator(retired.parent_path()))
-	{
-		EXPECT_NE(entry.path().filename().string().rfind(".staging-", 0), 0u) << entry.path().string();
-	}
+	EXPECT_TRUE(recovered.has_value()) << (recovered.has_value() ? "" : recovered.error());
+	EXPECT_TRUE(reinstalled.has_value()) << (reinstalled.has_value() ? "" : reinstalled.error());
+	EXPECT_EQ(read_file((releases / "rel_1" / "app.exe").string()), "second");
+	EXPECT_FALSE(std::filesystem::exists(releases / "rel_1" / "leftover.txt"));
+	EXPECT_FALSE(retired) << "치우지 못한 이전 사본이 백업 이름으로 남았다";
+	EXPECT_EQ(remaining, 3u);
+	ASSERT_TRUE(installer.recover_interrupted().has_value());
+	EXPECT_EQ(each_internal(std::filesystem::perms::owner_all), 0u);
 }
 
 TEST(ReleaseInstallerTest, InstallRecoversTheReleaseSlotLeftBehindByAnInterruptedSwap)

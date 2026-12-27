@@ -10,6 +10,8 @@ namespace Health
 	public:
 		explicit NetworkProbe(const HealthCheckSpec& spec);
 
+		static auto validate(const HealthCheckSpec& spec) -> std::expected<void, std::string>;
+
 		auto probe(void) -> std::expected<void, std::string> override;
 
 	private:

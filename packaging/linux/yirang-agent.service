@@ -21,8 +21,8 @@ LogsDirectory=yirang-agent
 LogsDirectoryMode=0750
 UMask=0027
 NoNewPrivileges=yes
-PrivateTmp=yes
 ProtectSystem=strict
+ReadWritePaths=/tmp /var/tmp
 ProtectHome=yes
 
 [Install]

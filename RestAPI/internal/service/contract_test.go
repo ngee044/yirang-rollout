@@ -59,6 +59,11 @@ func TestSharedCommandAndPathContract(t *testing.T) {
 				t.Errorf("path %q, want valid=%t", path, valid)
 			}
 		}
+		for _, integer := range cases[group+"_integers"] {
+			if oversizedInteger(integer) == valid {
+				t.Errorf("integer %s, want valid=%t", integer, valid)
+			}
+		}
 	}
 }
 

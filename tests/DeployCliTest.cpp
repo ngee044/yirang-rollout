@@ -7,6 +7,7 @@
 #include "Configurations.h"
 #include "Confirmation.h"
 #include "IArtifactStore.h"
+#include "JsonFile.h"
 #include "ReleaseManifest.h"
 #include "RestClient.h"
 
@@ -41,6 +42,10 @@ namespace
 				return std::unexpected("upload refused");
 			}
 
+			if (on_upload_)
+			{
+				on_upload_(object_key);
+			}
 			uploaded_.insert({ object_key, local_path });
 			std::ifstream source(local_path, std::ios::binary);
 			std::ostringstream buffer;
@@ -73,6 +78,7 @@ namespace
 
 		auto uploaded(void) const -> std::map<std::string, std::string> { return uploaded_; }
 
+		auto on_upload(std::function<void(const std::string&)> callback) -> void { on_upload_ = std::move(callback); }
 		auto fail_uploads(void) -> void { fail_uploads_ = true; }
 		auto fail_manifest(void) -> void { fail_manifest_ = true; }
 		auto contents(void) const -> std::map<std::string, std::string> { return contents_; }
@@ -85,6 +91,7 @@ namespace
 		std::map<std::string, std::string> contents_;
 		std::vector<std::string> order_;
 		std::string downloaded_path_;
+		std::function<void(const std::string&)> on_upload_;
 		int signatures_{ 0 };
 		bool fail_uploads_{ false };
 		bool fail_manifest_{ false };
@@ -93,7 +100,10 @@ namespace
 	class PublicationServer
 	{
 	public:
-		explicit PublicationServer(const std::string& body) { worker_ = std::thread(&PublicationServer::serve, this, body); }
+		explicit PublicationServer(const std::string& body, const std::string& status = "202 Accepted")
+		{
+			worker_ = std::thread(&PublicationServer::serve, this, body, status);
+		}
 
 		~PublicationServer(void)
 		{
@@ -114,7 +124,7 @@ namespace
 		}
 
 	private:
-		auto serve(const std::string& body) -> void
+		auto serve(const std::string& body, const std::string& status) -> void
 		{
 			while (!stopping_)
 			{
@@ -155,7 +165,7 @@ namespace
 					request_ = request;
 				}
 
-				const auto response = std::format("HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.size(), body);
+				const auto response = std::format("HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, body.size(), body);
 				TestSupport::send_response(client, response);
 				TestSupport::close_socket(client);
 				return;
@@ -231,6 +241,24 @@ TEST(DeployCliTest, EveryCommandRequiresControlPlaneUrl)
 		ASSERT_FALSE(result.has_value()) << name;
 		EXPECT_NE(result.error().find("control_plane_url"), std::string::npos) << name;
 	}
+}
+
+TEST(DeployCliTest, UnavailableConfigurationIsNamedInTheFailureWithoutCreatingItsFolder)
+{
+	const TemporaryTree tree;
+	const auto absent = tree.path("typo/cli.json");
+	const auto folder = tree.path("folder.json");
+	std::filesystem::create_directory(folder);
+
+	for (const auto& path : { absent, folder })
+	{
+		const auto required = make_configurations({ "--config_path", path })->validate_required();
+		ASSERT_FALSE(required.has_value());
+		EXPECT_NE(required.error().find("control_plane_url is required"), std::string::npos) << required.error();
+		EXPECT_NE(required.error().find(path), std::string::npos) << required.error();
+	}
+	EXPECT_FALSE(std::filesystem::exists(tree.path("typo"))) << "잘못 적은 경로에 폴더를 만들었다";
+	EXPECT_TRUE(make_configurations({ "--config_path", absent, "--control_plane_url", "http://127.0.0.1:1" })->validate_required().has_value());
 }
 
 TEST(DeployCliTest, DeployRequiresUploadListAndBucket)
@@ -329,6 +357,31 @@ TEST(DeployCliTest, DeployStopsWhenAnUploadFails)
 	EXPECT_TRUE(store->uploaded().empty());
 }
 
+TEST(DeployCliTest, DeployStopsWhenAFileChangesDuringItsUpload)
+{
+	TemporaryTree tree;
+	const auto first = tree.write("app.exe", "binary");
+	const auto second = tree.write("config.json", "{}");
+	auto configurations = make_configurations({ "--control_plane_url", "http://127.0.0.1:1", "--s3_bucket", "b", "--upload_file_list", first + "," + second });
+	auto store = std::make_shared<RecordingStore>();
+	store->on_upload(
+		[&tree](const std::string& key)
+		{
+			if (key.ends_with("/config.json"))
+			{
+				tree.write("config.json", R"({"rebuilt":true})");
+			}
+		});
+	Commands commands(*configurations, store, unreachable_client());
+
+	const auto result = commands.run("deploy", {});
+
+	ASSERT_FALSE(result.has_value());
+	EXPECT_NE(result.error().find("config.json"), std::string::npos) << result.error();
+	EXPECT_NE(result.error().find("changed while it was being uploaded"), std::string::npos) << result.error();
+	EXPECT_EQ(store->order().size(), 2u) << "내용이 다른 릴리스의 매니페스트를 게시했다";
+}
+
 TEST(DeployCliTest, PublicationRequiresEveryDeviceToSucceed)
 {
 	for (const auto& body : { published_response, partial_response })
@@ -345,10 +398,105 @@ TEST(DeployCliTest, PublicationRequiresEveryDeviceToSucceed)
 		else
 		{
 			ASSERT_FALSE(result.has_value());
-			EXPECT_NE(result.error().find("publication failed for 1 of 2"), std::string::npos);
+			EXPECT_NE(result.error().find("publication was not confirmed for 1 of 2"), std::string::npos);
 		}
 		EXPECT_TRUE(server.request().starts_with("POST /api/v1/commands "));
 	}
+}
+
+TEST(DeployCliTest, PartialPublicationNamesTheRequestIdOnlyWhenItCanBeResent)
+{
+	for (const auto& [identity, hint] : std::map<std::string, std::string>{ { R"("command":"restart_service","request_id":"R-1")", " with --request_id R-1" },
+																			{ R"("command":"download_version","request_id":"R-1")", "" },
+																			{ R"("command":"current_status")", "" } })
+	{
+		PublicationServer server(std::format(
+			R"({{"success":true,"data":{{{},"targeted":2,"published":1,"deliveries":[{{"queue":"pc-001","message_id":"m"}},{{"queue":"pc-002","error":"timeout"}}]}}}})",
+			identity));
+		auto configurations = make_configurations({ "--control_plane_url", server.url() });
+		Commands commands(*configurations, nullptr, std::make_shared<RestClient>(server.url(), "", std::chrono::seconds(3)));
+
+		const auto result = commands.run("command", { "restart_service" });
+
+		ASSERT_FALSE(result.has_value());
+		EXPECT_TRUE(result.error().ends_with("before retrying" + hint)) << result.error();
+		EXPECT_NE(result.error().find("publication was not confirmed for 1 of 2"), std::string::npos) << result.error();
+	}
+}
+
+TEST(DeployCliTest, RequestIdIsSentOnlyWhenItIsGivenOnTheCommandLine)
+{
+	TemporaryTree tree;
+	const std::string values = R"({"label":"new","ratio":0.1})";
+	const std::map<std::string, std::vector<std::string>> sent{
+		{ "current_status", {} },
+		{ "apply_version", { "rel_1" } },
+		{ "rollback_version", { "rel_1" } },
+		{ "update_configuration", { "app.json" } },
+		{ "restart_service", {} },
+		{ "clean_old_version", {} },
+		{ "reboot_device", {} },
+	};
+	for (const auto& [name, rest] : sent)
+	{
+		SCOPED_TRACE(name);
+		std::vector<boost::json::object> payloads;
+		for (const std::optional<std::string>& id : { std::optional<std::string>(), std::optional<std::string>("R-1"), std::optional<std::string>("") })
+		{
+			PublicationServer server(published_response);
+			const auto path = tree.write("cli.json", std::format(R"({{"control_plane_url":"{}","request_id":"from-file"}})", server.url()));
+			std::vector<std::string> options{ "--config_path", path, "--config_values", values };
+			if (id)
+			{
+				options.insert(options.end(), { "--request_id", *id });
+			}
+			auto configurations = make_configurations(options);
+			std::istringstream input;
+			std::ostringstream output;
+			auto confirmation = std::make_shared<Confirmation>(name, false, input, output);
+			Commands commands(*configurations, nullptr, std::make_shared<RestClient>(server.url(), "", std::chrono::seconds(3)), confirmation);
+			std::vector<std::string> arguments{ name };
+			arguments.insert(arguments.end(), rest.begin(), rest.end());
+
+			const auto result = commands.run("command", arguments);
+
+			ASSERT_TRUE(result.has_value()) << result.error();
+			const auto request = server.request();
+			const auto body = boost::json::parse(request.substr(request.find("\r\n\r\n") + 4)).as_object();
+			EXPECT_EQ(body.at("command"), name.c_str());
+			auto payload = body.at("payload").as_object();
+			ASSERT_EQ(payload.contains("request_id"), id.has_value());
+			if (id)
+			{
+				EXPECT_EQ(payload.at("request_id"), id->c_str()) << "빈 ID 를 버리면 새 요청으로 실행된다";
+			}
+			payload.erase("request_id");
+			payloads.push_back(payload);
+		}
+		EXPECT_EQ(payloads.at(1), payloads.at(0));
+	}
+}
+
+TEST(DeployCliTest, RequestIdIsRefusedForRequestsThatCannotBeRepeated)
+{
+	TemporaryTree tree;
+	const auto file = tree.write("app.exe", "binary");
+	PublicationServer server(published_response);
+	auto configurations = make_configurations({ "--control_plane_url", server.url(), "--s3_bucket", "b", "--upload_file_list", file, "--request_id", "R-1" });
+	auto store = std::make_shared<RecordingStore>();
+	Commands commands(*configurations, store, std::make_shared<RestClient>(server.url(), "", std::chrono::seconds(3)));
+
+	for (const auto& [name, arguments] : std::multimap<std::string, std::vector<std::string>>{
+			 { "deploy", {} }, { "results", {} }, { "results", { "latest" } }, { "command", { "download_version", "rel_1" } } })
+	{
+		const auto result = commands.run(name, arguments);
+
+		ASSERT_FALSE(result.has_value()) << name;
+		EXPECT_NE(result.error().find("--request_id"), std::string::npos) << result.error();
+	}
+	EXPECT_TRUE(store->uploaded().empty()) << "거부할 배포의 파일을 먼저 올렸다";
+	EXPECT_TRUE(store->downloaded_path().empty());
+	EXPECT_TRUE(server.request().empty());
 }
 
 TEST(DeployCliTest, RejectsMalformedPublicationResponses)
@@ -376,8 +524,30 @@ TEST(DeployCliTest, DeployReportsPartialPublicationFailure)
 	Commands commands(*configurations, std::make_shared<RecordingStore>(), client);
 	const auto result = commands.run("deploy", {});
 	ASSERT_FALSE(result.has_value());
-	EXPECT_NE(result.error().find("publication failed for 1 of 2"), std::string::npos);
+	EXPECT_NE(result.error().find("publication was not confirmed for 1 of 2"), std::string::npos);
 	EXPECT_TRUE(server.request().starts_with("POST /api/v1/deployments "));
+}
+
+TEST(DeployCliTest, DeployNamesTheUploadedReleaseWhenItsRequestFails)
+{
+	TemporaryTree tree;
+	const auto file = tree.write("app.exe", "binary");
+	PublicationServer server(R"({"success":false,"error":{"code":"PUBLISH_FAILED","message":"no queue confirmed the command"}})", "502 Bad Gateway");
+	for (const auto& [url, reason] : std::map<std::string, std::string>{ { server.url(), "502 PUBLISH_FAILED" }, { "http://127.0.0.1:1", "cannot reach" } })
+	{
+		auto configurations = make_configurations({ "--control_plane_url", url, "--s3_bucket", "b", "--upload_file_list", file, "--output_format", "json" });
+		auto store = std::make_shared<RecordingStore>();
+		Commands commands(*configurations, store, std::make_shared<RestClient>(url, "", std::chrono::seconds(3)));
+
+		const auto result = commands.run("deploy", {});
+
+		ASSERT_FALSE(result.has_value());
+		EXPECT_NE(result.error().find(reason), std::string::npos) << result.error();
+		const auto manifest = Release::ReleaseManifest::parse(store->contents().at(store->order().back()));
+		ASSERT_TRUE(manifest.has_value());
+		EXPECT_TRUE(result.error().ends_with(std::format("use 'command download_version {}'", manifest->release_id)))
+			<< "다시 요청할 방법을 알 수 없다: " << result.error();
+	}
 }
 
 TEST(DeployCliTest, DeployManifestCanReissueTheSameDownload)
@@ -542,6 +712,26 @@ TEST(DeployCliTest, UpdateConfigurationRejectsValuesThatAreNotAJsonObject)
 	EXPECT_NE(result.error().find("--config_values"), std::string::npos) << result.error();
 }
 
+TEST(DeployCliTest, UpdateConfigurationSendsNumbersUnchangedOrRefusesThem)
+{
+	PublicationServer server(published_response);
+	auto configurations = make_configurations({ "--control_plane_url", server.url(), "--config_values", R"({"ratio":447361765582.00235})" });
+	Commands commands(*configurations, nullptr, std::make_shared<RestClient>(server.url(), "", std::chrono::seconds(3)));
+	ASSERT_TRUE(commands.run("command", { "update_configuration", "app.json" }).has_value());
+	const auto request = server.request();
+	const auto sent = Storage::parse_json_object(request.substr(request.find("\r\n\r\n") + 4));
+	ASSERT_TRUE(sent.has_value()) << sent.error();
+	EXPECT_EQ(sent->at("payload").at("values").at("ratio").as_double(), 447361765582.00235);
+
+	auto oversized = make_configurations({ "--control_plane_url", "http://127.0.0.1:1", "--config_values", R"({"serial":99999999999999999999})" });
+	Commands refused(*oversized, nullptr, unreachable_client());
+	const auto result = refused.run("command", { "update_configuration", "app.json" });
+	ASSERT_FALSE(result.has_value());
+	EXPECT_NE(result.error().find("--config_values"), std::string::npos) << result.error();
+	EXPECT_NE(result.error().find("does not fit in 64 bits"), std::string::npos) << result.error();
+	EXPECT_EQ(result.error().find("99999999999999999999"), std::string::npos) << "비밀일 수 있는 설정 값을 오류에 노출했다";
+}
+
 TEST(DeployCliTest, RebootDeviceRequiresConfirmationLikeCleanOldVersion)
 {
 	auto configurations = make_configurations({ "--control_plane_url", "http://127.0.0.1:1", "--target_group", "kiosk" });
@@ -681,7 +871,7 @@ TEST(DeployCliTest, DestructiveCommandIsNotPublishedWhenTheOperatorDeclines)
 {
 	auto configurations = make_configurations({ "--control_plane_url", "http://127.0.0.1:1", "--target_group", "kiosk" });
 
-	std::istringstream input("n\n");
+	std::istringstream input("n\nn\n");
 	std::ostringstream output;
 	auto confirmation = std::make_shared<Confirmation>("", true, input, output);
 
@@ -693,6 +883,12 @@ TEST(DeployCliTest, DestructiveCommandIsNotPublishedWhenTheOperatorDeclines)
 	EXPECT_NE(result.error().find("was not confirmed"), std::string::npos) << result.error();
 	EXPECT_EQ(result.error().find("cannot reach"), std::string::npos) << result.error();
 	EXPECT_NE(output.str().find("group 'kiosk'"), std::string::npos) << output.str();
+
+	auto resending = make_configurations({ "--control_plane_url", "http://127.0.0.1:1", "--target_group", "kiosk", "--request_id", "R-1" });
+	const auto resent = Commands(*resending, nullptr, unreachable_client(), confirmation).run("command", { "clean_old_version" });
+
+	ASSERT_FALSE(resent.has_value());
+	EXPECT_NE(resent.error().find("was not confirmed"), std::string::npos) << "다시 보낼 때 확인을 생략했다: " << resent.error();
 }
 
 TEST(DeployCliTest, DestructiveCommandWithoutATargetGroupSaysTheWholeFleetIsHit)
@@ -886,6 +1082,9 @@ TEST(DeployCliTest, RejectsAmbiguousOptionsBeforeChoosingCommandScope)
 	EXPECT_FALSE(parse({ "yirang", "command", "current_status", "--target_group" }).has_value());
 	EXPECT_FALSE(parse({ "yirang", "command", "current_status", "--target_group", "--output_format", "json" }).has_value());
 	EXPECT_FALSE(parse({ "yirang", "deploy", "--target_group", "kiosk", "--target_group", "" }).has_value());
+	EXPECT_FALSE(parse({ "yirang", "command", "restart_service", "--request_id" }).has_value());
+	EXPECT_FALSE(parse({ "yirang", "command", "restart_service", "--request_id", "R-1", "--request_id", "R-2" }).has_value());
+	EXPECT_TRUE(parse({ "yirang", "command", "restart_service", "--request_id", "R-1" }).has_value());
 	for (const auto* option : { "--api_token=private-value", "--config_values=private-value" })
 	{
 		const auto rejected = parse({ "yirang", "command", "current_status", option });

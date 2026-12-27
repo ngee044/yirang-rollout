@@ -68,7 +68,7 @@ export RESULT_HISTORY_PATH="$PWD/build/$COMPOSE_PROJECT_NAME-results.json"
 | `POST /api/v1/commands` | 202 | 명령별 `payload`를 검증하고 발행 |
 | `GET /api/v1/results` | 200 | 새 결과 수집 또는 이미 수집한 기록 조회 |
 
-POST에는 `Content-Type: application/json`과 JSON 객체 하나가 필요합니다. 문자 인코딩 등의 미디어 타입 매개변수는 허용합니다. 요청 본문과 최종 직렬화한 큐 봉투는 각각 1MiB 이내여야 하며, 봉투를 포함한 객체·배열 중첩 한도는 32단계입니다. [SQS 메시지 제한](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html)보다 작게 설정한 큐라면 해당 큐의 상한도 적용됩니다.
+POST에는 `Content-Type: application/json`과 JSON 객체 하나가 필요합니다. 문자 인코딩 등의 미디어 타입 매개변수는 허용합니다. 본문은 UTF-8이어야 하며 다른 인코딩은 400으로 거부합니다. Agent가 정확히 표현할 수 없는 64비트 범위 밖의 정수(`-9223372036854775808` 미만 또는 `18446744073709551615` 초과)도 400으로 거부합니다. 요청 본문과 최종 직렬화한 큐 봉투는 각각 1MiB 이내여야 하며, 봉투를 포함한 객체·배열 중첩 한도는 32단계입니다. [SQS 메시지 제한](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html)보다 작게 설정한 큐라면 해당 큐의 상한도 적용됩니다.
 
 `group`을 생략하거나 빈 문자열을 주면 모든 등록 큐가 대상입니다. 명시적인 `null`, 문자열 이외 타입과 NUL 문자를 거부합니다. 두 POST 경로 모두 최상위 필드 이름이 대소문자만 다르거나 중복되면 400을 반환합니다. Agent는 봉투의 `target_group`을 자체 설정과 다시 대조합니다.
 
@@ -113,9 +113,9 @@ curl -fsS -H 'Content-Type: application/json' \
 
 파괴적 명령의 대화형 확인은 CLI에서 수행합니다. API를 직접 호출하면 별도 확인 없이 발행되므로 대상과 명령을 확인하십시오.
 
-`request_id`는 배포 요청에서는 최상위, 명령 요청에서는 `payload`에 넣습니다. 명령의 `payload` 안에서는 `request_id`를 소문자로 한 번만 지정합니다. 생략 시 상태 변경 명령에 서버가 생성합니다. 직접 지정하면 ASCII 영문·숫자·밑줄·하이픈 1~96자여야 합니다. 전송 결과가 불확실한 요청을 재시도할 때만 같은 ID와 같은 본문을 사용하십시오. Agent의 중복 방지는 최초 처리부터 15일간 유효하고, `latest`는 120일간 수집한 이력에서 중복을 구분합니다. 15일이 지난 뒤에도 새 작업, 새 서명 URL, 변경한 값에는 항상 새 ID를 사용하십시오. `current_status`는 매번 새 상태를 읽습니다.
+`request_id`는 배포 요청에서는 최상위, 명령 요청에서는 `payload`에 넣습니다. 명령의 `payload` 안에서는 `request_id`를 소문자로 한 번만 지정합니다. 생략 시 상태 변경 명령에 서버가 생성합니다. 직접 지정하면 ASCII 영문·숫자·밑줄·하이픈 1~96자여야 합니다. 전송 결과가 불확실한 요청을 재시도할 때만 같은 ID와 같은 본문을 사용하십시오. CLI에서는 `command`에 `--request_id`를 지정합니다. 서버가 ID를 생성했다면 오류 응답의 `error.request_id`에서 확인할 수 있습니다. Agent의 중복 방지는 최초 처리부터 15일간 유효하고, `latest`는 120일간 수집한 이력에서 중복을 구분합니다. 15일이 지난 뒤에도 새 작업, 새 서명 URL, 변경한 값에는 항상 새 ID를 사용하십시오. `current_status`는 매번 새 상태를 읽습니다.
 
-발행에 성공하면 `success: true`와 `data`가 반환됩니다. `data`에는 `command`, `targeted`, `published`, `deliveries`가 들어갑니다. 요청 ID가 있으면 `request_id`, 배포 요청이면 `release_id`도 포함됩니다. 대상별로 `queue`, `queue_url`과 성공 시 `message_id`, 실패 시 `error`가 있습니다. **하나 이상의 큐가 받으면 202입니다.** 부분 실패는 `published < targeted`로 판정하고 각 기기의 최종 성공 여부는 결과 큐에서 확인하십시오.
+발행에 성공하면 `success: true`와 `data`가 반환됩니다. `data`에는 `command`, `targeted`, `published`, `deliveries`가 들어갑니다. 요청 ID가 있으면 `request_id`, 배포 요청이면 `release_id`도 포함됩니다. 대상별로 `queue`, `queue_url`과 성공 시 `message_id`, 실패 시 `error`가 있습니다. **하나 이상의 큐에서 발행을 확인하면 202입니다.** `error`가 있는 큐도 응답만 유실됐을 수 있습니다. 부분 실패는 `published < targeted`로 판정하고 각 기기의 최종 성공 여부는 결과 큐에서 확인하십시오.
 
 ### 결과와 이력
 
@@ -137,16 +137,18 @@ curl -fsS 'http://127.0.0.1:8080/api/v1/results?view=history&device_id=pc-001&li
 {"success":false,"error":{"code":"BAD_REQUEST","message":"..."}}
 ```
 
+요청 ID가 있는 명령의 발행을 어느 큐에서도 확인하지 못하면 `error.request_id`에 그 ID를 함께 반환합니다. SQS가 명령을 받은 뒤 응답만 유실됐을 수 있습니다. 결과를 먼저 조회하고, 다시 보낼 때는 이 ID와 같은 본문을 사용하십시오. 새 ID로 보내면 같은 작업이 두 번 실행될 수 있습니다. CLI에서는 처음과 같은 명령에 `--request_id <ID>`를 붙입니다. `deploy`와 `download_version`에는 이 옵션을 쓸 수 없으므로 `command download_version <릴리스 ID>`로 새로 요청하십시오.
+
 | HTTP | 대표 코드 | 확인할 항목 |
 |---|---|---|
-| 400 | `BAD_REQUEST`, `UNSUPPORTED_COMMAND` | JSON 형식, 그룹, ID, 중첩 깊이와 명령별 필드 |
+| 400 | `BAD_REQUEST`, `UNSUPPORTED_COMMAND` | UTF-8 여부, JSON 형식, 정수 범위, 그룹, ID, 중첩 깊이와 명령별 필드 |
 | 404 | `NO_TARGETS` | 그룹과 등록 목록 |
 | 405 | `METHOD_NOT_ALLOWED` | 허용된 메서드. `results`는 GET만 수락합니다. |
 | 413 | `REQUEST_TOO_LARGE` | 원본 본문과 이스케이프를 포함한 최종 봉투 크기 |
 | 415 | `UNSUPPORTED_MEDIA_TYPE` | `Content-Type` |
 | 499, 504 | `CLIENT_CLOSED`, `TIMEOUT` | 클라이언트 종료와 처리 시한 |
 | 500 | `INTERNAL` | 서버 기록, 이력 파일 쓰기 권한, 큐 연결 상태 |
-| 502, 503 | `PUBLISH_FAILED`, `NO_RESULT_QUEUE` | 모든 대상 발행 실패 또는 결과 수집용 큐 미지정 |
+| 502, 503 | `PUBLISH_FAILED`, `NO_RESULT_QUEUE` | 발행이 확인된 대상 없음(`error.request_id` 확인) 또는 결과 수집용 큐 미지정 |
 
 ## 검증
 

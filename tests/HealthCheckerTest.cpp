@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <format>
 #include <memory>
 #include <optional>
 #include <string>
@@ -256,15 +257,18 @@ TEST(HealthCheckerTest, HttpProbeChecksBodyPattern)
 	EXPECT_FALSE(mismatched.probe().has_value());
 }
 
-TEST(HealthCheckerTest, NetworkProbeRequiresPort)
+TEST(HealthCheckerTest, NetworkProbeRequiresAValidPort)
 {
-	HealthCheckSpec spec;
-	spec.kind = CheckKind::Tcp;
-	spec.port = 0;
+	for (const auto port : { -1, 0, 65536, 127675 })
+	{
+		HealthCheckSpec spec;
+		spec.kind = CheckKind::Tcp;
+		spec.port = port;
 
-	NetworkProbe probe(spec);
-	const auto result = probe.probe();
+		NetworkProbe probe(spec);
+		const auto result = probe.probe();
 
-	ASSERT_FALSE(result.has_value());
-	EXPECT_NE(result.error().find("port is required"), std::string::npos);
+		ASSERT_FALSE(result.has_value());
+		EXPECT_NE(result.error().find(std::format("got {}", port)), std::string::npos) << result.error();
+	}
 }

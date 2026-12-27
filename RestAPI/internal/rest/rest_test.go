@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hyunkyu/yirang-rollout/RestAPI/internal/apierr"
 	"github.com/hyunkyu/yirang-rollout/RestAPI/internal/config"
@@ -181,6 +182,79 @@ func TestWriteEndpointsValidateTheEntireBody(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestWriteEndpointsRejectBodiesThatAreNotUTF8(t *testing.T) {
+	bodies := map[string]string{
+		"/api/v1/deployments": "{\"release_id\":\"rel_\xb0\xa1\"}",
+		"/api/v1/commands":    "{\"command\":\"update_configuration\",\"payload\":{\"path\":\"app.json\",\"values\":{\"title\":\"\xb0\xa1\"}}}",
+	}
+
+	for path, body := range bodies {
+		t.Run(path, func(t *testing.T) {
+			svc := &stubService{result: &service.PublishResult{}}
+			recorder := call(t, newTestHandler(svc), http.MethodPost, path, body)
+
+			if recorder.Code != http.StatusBadRequest || decodeEnvelope(t, recorder).Error.Code != apierr.CodeBadRequest {
+				t.Fatalf("status = %d, want 400 (%s)", recorder.Code, recorder.Body.String())
+			}
+			if svc.deployed != nil || svc.commandCalls != 0 {
+				t.Error("an unreadable body must not reach the service")
+			}
+		})
+	}
+}
+
+type unansweredPublisher struct {
+	bodies chan string
+}
+
+func (p unansweredPublisher) Send(ctx context.Context, _, body string) (string, error) {
+	p.bodies <- body
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func TestUnconfirmedPublishReturnsTheRequestIDForASafeRetry(t *testing.T) {
+	cfg := &config.Config{
+		DeviceQueues:   []config.DeviceQueue{{Name: "pc-001", URL: "https://sqs.test/pc-001", Group: "kiosk"}},
+		RequestTimeout: 20 * time.Millisecond,
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	publisher := unansweredPublisher{bodies: make(chan string, 1)}
+	handler := NewHandler(cfg, service.New(cfg, publisher, nil, logger), logger)
+	publish := func(body string) (*errorBody, string) {
+		recorder := call(t, handler, http.MethodPost, "/api/v1/commands", body)
+		if recorder.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502 (%s)", recorder.Code, recorder.Body.String())
+		}
+		var message struct {
+			Payload struct {
+				RequestID string `json:"request_id"`
+			} `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(<-publisher.bodies), &message); err != nil {
+			t.Fatalf("published body is not an envelope: %v", err)
+		}
+		return decodeEnvelope(t, recorder).Error, message.Payload.RequestID
+	}
+
+	failure, sent := publish(`{"command":"restart_service"}`)
+	if sent == "" || failure.RequestID != sent || !strings.Contains(failure.Message, sent) {
+		t.Fatalf("the queue may hold request_id %q but the caller was told %+v", sent, failure)
+	}
+	if failure.Code != apierr.CodePublishFailed || strings.Contains(failure.Message, "no queue accepted") {
+		t.Errorf("an unconfirmed publish must not be described as refused: %+v", failure)
+	}
+
+	retried, resent := publish(`{"command":"restart_service","payload":{"request_id":"` + sent + `"}}`)
+	if resent != sent || retried.RequestID != sent {
+		t.Errorf("the retry used request_id %q and answered %q, want %q", resent, retried.RequestID, sent)
+	}
+
+	if status, id := publish(`{"command":"current_status"}`); id != "" || status.RequestID != "" {
+		t.Errorf("a status query has no request_id to repeat: %q, %+v", id, status)
 	}
 }
 

@@ -2,11 +2,15 @@
 
 #include "SqsMessageConsumer.h"
 #include "SqsMessagePublisher.h"
+#include "LoopbackListener.h"
 
 #include <chrono>
 #include <cstdlib>
+#include <format>
+#include <future>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace Messaging;
 
@@ -100,6 +104,43 @@ TEST(MessagingTest, OptionsAreRetained)
 	EXPECT_EQ(consumer.options().queue_url, options.queue_url);
 	EXPECT_EQ(consumer.options().wait_time_seconds, 5);
 	EXPECT_EQ(consumer.options().visibility_timeout_seconds, 60);
+}
+
+TEST(MessagingTest, IdlePollWaitsForTheResponseOnOneConnection)
+{
+	TestSupport::LoopbackListener listener;
+	auto options = local_options();
+	options.endpoint = std::format("http://127.0.0.1:{}", listener.port());
+	options.queue_url = options.endpoint + "/000000000000/yirang-test";
+	options.wait_time_seconds = 5;
+
+	SqsMessageConsumer consumer(options);
+	ASSERT_TRUE(consumer
+					.handler([](const std::string&) -> std::expected<void, std::string> { return {}; })
+					.has_value());
+	ASSERT_TRUE(consumer.start().has_value());
+
+	std::vector<TestSupport::Socket> connections;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+	while (std::chrono::steady_clock::now() < deadline)
+	{
+		if (const auto client = listener.next(); client != TestSupport::kInvalidSocket)
+		{
+			connections.push_back(client);
+		}
+	}
+
+	listener.close();
+	auto stopping = std::async(std::launch::async, [&consumer](void) { consumer.stop(); });
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	for (const auto client : connections)
+	{
+		TestSupport::send_response(client, "HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: 2\r\n\r\n{}");
+		TestSupport::close_socket(client);
+	}
+	stopping.get();
+
+	EXPECT_EQ(connections.size(), 1U);
 }
 
 TEST(MessagingIntegrationTest, PublishedMessageReachesConsumer)

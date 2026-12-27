@@ -45,6 +45,8 @@ namespace Deploy
 	private:
 		auto switch_release(const std::string& release_id, const std::optional<std::string>& source, const std::string& request_id) -> std::expected<void, std::string>;
 		auto validate_service_executable(void) const -> std::expected<void, std::string>;
+		auto validate_working_directory(const std::string& release_root = {}) const -> std::expected<void, std::string>;
+		auto validate_before_stop(const std::string& release_root, bool switches_release) -> std::expected<void, std::string>;
 		auto launch(const std::string& release_id) -> std::expected<void, std::string>;
 		auto complete_activation(const std::string& release_id, bool restoring = false) -> std::expected<void, std::string>;
 		auto await_ready(void) -> std::expected<void, std::string>;
@@ -60,6 +62,7 @@ namespace Deploy
 		auto unreadable_record(const std::string& reason) -> std::expected<RuntimeRecord, std::string>;
 		auto write_record(const RuntimeRecord& next) const -> std::expected<void, std::string>;
 		auto clear_record(void) const -> std::expected<void, std::string>;
+		auto mark_stopping(bool stopping) -> void;
 
 		std::shared_ptr<Install::ReleaseInstaller> installer_;
 		std::shared_ptr<Process::IProcessSupervisor> supervisor_;

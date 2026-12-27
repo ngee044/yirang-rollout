@@ -9,7 +9,43 @@
  		log_root_ = std::format("{}/", std::filesystem::current_path().string());
  
  		log_types_ = std::max(file_mode_.load(), console_mode_.load());
-@@ -478,38 +478,35 @@
+@@ -269,7 +269,22 @@
+ 
+ 		write_console(console_messages);
+ 		write_database(database_messages);
+-		auto removed_lines = write_file(std::format("{}.log", file_name), file_messages);
++		static bool file_unavailable = false;
++		std::deque<std::string> removed_lines;
++		try
++		{
++			removed_lines = write_file(std::format("{}.log", file_name), file_messages);
++			file_unavailable = file_unavailable && file_messages.empty();
++		}
++		catch (const std::exception& exception)
++		{
++			if (!file_unavailable)
++			{
++				std::cerr << "cannot write log file: " << exception.what() << '\n';
++			}
++			file_unavailable = true;
++			return;
++		}
+ 
+ 		if (!file_backup_mode_)
+ 		{
+@@ -410,7 +425,10 @@
+ 			read_lines.push_back(message);
+ 		}
+ 
+-		file.open(target_path, std::ios::out | std::ios::trunc, locale_);
++		if (const auto opened = file.open(target_path, std::ios::out | std::ios::trunc, locale_); !opened)
++		{
++			throw std::runtime_error(opened.error());
++		}
+ 		file.write_lines(read_lines);
+ 		file.close();
+ 
+@@ -478,38 +496,35 @@
  			return previous_check_flag;
  		}
  

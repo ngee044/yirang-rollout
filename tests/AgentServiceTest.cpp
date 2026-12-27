@@ -390,6 +390,9 @@ TEST(AgentServiceTest, UpdateConfigurationMergesValuesIntoTheActiveRelease)
 	AgentService service(options, nullptr, publisher, engine);
 
 	const auto existing = tree.write("service/releases/rel_1/config/app.json.tmp", "in use");
+	const auto shared
+		= std::filesystem::perms::owner_read | std::filesystem::perms::owner_write | std::filesystem::perms::group_read | std::filesystem::perms::others_read;
+	std::filesystem::permissions(tree.path("service/releases/rel_1/config/app.json"), shared);
 	const auto payload = R"({"path":"config/app.json","values":{"endpoint":"https://new","nested":{"b":9}}})";
 	EXPECT_TRUE(service.handle(envelope(Commands::kUpdateConfiguration, payload)).has_value());
 	EXPECT_NE(publisher->body().find("\"success\":true"), std::string::npos) << publisher->body();
@@ -399,12 +402,59 @@ TEST(AgentServiceTest, UpdateConfigurationMergesValuesIntoTheActiveRelease)
 	buffer << stream.rdbuf();
 
 	const auto document = boost::json::parse(buffer.str()).as_object();
+#ifndef _WIN32
+	EXPECT_EQ(std::filesystem::status(tree.path("service/releases/rel_1/config/app.json")).permissions(), shared) << "다른 계정이 설정 파일을 읽지 못하게 됐다";
+#endif
 	EXPECT_TRUE(std::filesystem::exists(existing));
 	EXPECT_EQ(tree.read("service/releases/rel_1/config/app.json.tmp"), "in use");
 	EXPECT_EQ(document.at("endpoint").as_string(), "https://new");
 	EXPECT_EQ(document.at("retries").as_int64(), 1) << "병합이 건드리지 않은 키를 잃었다";
 	EXPECT_EQ(document.at("nested").as_object().at("a").as_int64(), 1) << "중첩 객체가 통째로 교체됐다";
 	EXPECT_EQ(document.at("nested").as_object().at("b").as_int64(), 9);
+}
+
+TEST(AgentServiceTest, UpdateConfigurationNeverChangesANumberItCannotRepresent)
+{
+	TemporaryTree tree;
+	auto publisher = std::make_shared<RecordingPublisher>();
+	const auto staging = tree.make_version("rel_1");
+	tree.write("versions/rel_1/app.json", R"({"scale":96130712789.59317,"limit":18446744073709551615,"note":"\" 99999999999999999999","mode":"a"})");
+	tree.write("versions/rel_1/wide.json", R"({"serial":99999999999999999999,"mode":"a"})");
+
+	Install::InstallOptions install_options;
+	install_options.service_root = tree.service_root();
+	auto installer = std::make_shared<Install::ReleaseInstaller>(install_options);
+	ASSERT_TRUE(installer->install("rel_1", staging).has_value());
+	ASSERT_TRUE(installer->activate("rel_1").has_value());
+	Deploy::ServiceSpec spec;
+	spec.executable = "app.exe";
+	auto engine = std::make_shared<Deploy::DeploymentEngine>(installer, std::make_shared<Process::NativeProcessSupervisor>(), spec, Health::HealthCheckSpec{});
+	AgentOptions options;
+	options.version_root = tree.version_root();
+	options.service_root = tree.service_root();
+	options.result_queue_url = "https://sqs.example/results";
+	AgentService service(options, nullptr, publisher, engine);
+	const auto update = [&](const std::string& payload)
+	{
+		EXPECT_TRUE(service.handle(envelope(Commands::kUpdateConfiguration, payload)).has_value());
+		return publisher->body();
+	};
+
+	auto report = update(R"({"path":"app.json","values":{"mode":"b","ratio":447361765582.00235}})");
+	EXPECT_NE(report.find(R"("success":true)"), std::string::npos) << report;
+	const auto updated = Storage::read_json_object(tree.path("service/releases/rel_1/app.json"));
+	ASSERT_TRUE(updated.has_value()) << updated.error().message;
+	EXPECT_EQ(updated->at("scale").as_double(), 96130712789.59317);
+	EXPECT_EQ(updated->at("ratio").as_double(), 447361765582.00235);
+	EXPECT_EQ(updated->at("limit").as_uint64(), 18446744073709551615u);
+
+	for (const auto* payload : { R"({"path":"wide.json","values":{"mode":"b"}})", R"({"path":"app.json","values":{"serial":-9223372036854775809}})" })
+	{
+		report = update(payload);
+		EXPECT_NE(report.find(R"("success":false)"), std::string::npos) << report;
+		EXPECT_NE(report.find("does not fit in 64 bits"), std::string::npos) << report;
+	}
+	EXPECT_EQ(tree.read("service/releases/rel_1/wide.json"), R"({"serial":99999999999999999999,"mode":"a"})");
 }
 
 TEST(AgentServiceTest, UpdateConfigurationRejectsAPathThatEscapesTheRelease)
@@ -1073,6 +1123,10 @@ TEST(AgentMessageTest, SharedCommandAndPathContract)
 		{
 			EXPECT_EQ(Storage::validate_relative_path(path, "install_path").has_value(), valid) << path;
 		}
+		for (const auto& integer : boost::json::value_to<std::vector<std::string>>(contract->at(valid ? "valid_integers" : "invalid_integers")))
+		{
+			EXPECT_EQ(Storage::parse_json_object(std::format("{{\"value\":{}}}", integer)).has_value(), valid) << integer;
+		}
 	}
 }
 
@@ -1264,6 +1318,45 @@ TEST(AgentStorageTest, RefusesUnexpectedTemporaryDirectoryWithoutRemovingIt)
 	AgentStorage storage;
 	EXPECT_FALSE(storage.prepare(tree.version_root(), tree.service_root()).has_value());
 	EXPECT_EQ(tree.read("service/state.json.tmp/data"), "keep");
+}
+
+TEST(AgentStorageTest, UndeletableLeftoversDoNotBlockStartupOrTheNextDownload)
+{
+	if (!TestSupport::deletion_is_enforced())
+	{
+		GTEST_SKIP() << "directory permissions are not enforced";
+	}
+	TemporaryTree tree;
+	tree.make_version("v1");
+	for (const auto* name : { ".retired-v1", ".staging-v1", ".staging-discard-1" })
+	{
+		std::filesystem::permissions(tree.make_version(name), std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+	}
+	AgentStorage storage;
+	const auto ready = storage.prepare(tree.version_root(), tree.service_root());
+
+	AgentOptions options;
+	options.version_root = tree.version_root();
+	options.service_root = tree.service_root();
+	options.result_queue_url = "https://sqs.example/results";
+	auto publisher = std::make_shared<RecordingPublisher>();
+	AgentService service(options, std::make_shared<ContentStore>("abc"), publisher);
+	const auto handled = service.handle(envelope(
+		Commands::kDownloadVersion,
+		R"({"release_id":"v1","artifacts":[{"install_path":"app","download_url":"https://s3.example/app","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]})"));
+	for (const auto& entry : std::filesystem::directory_iterator(tree.version_root()))
+	{
+		if (Storage::is_internal_name(entry.path().filename().string()))
+		{
+			std::filesystem::permissions(entry.path(), std::filesystem::perms::owner_all);
+		}
+	}
+
+	EXPECT_TRUE(ready.has_value()) << (ready.has_value() ? "" : ready.error());
+	EXPECT_TRUE(handled.has_value());
+	EXPECT_NE(publisher->body().find(R"("success":true)"), std::string::npos) << publisher->body();
+	EXPECT_EQ(tree.read("versions/v1/app"), "abc");
+	EXPECT_FALSE(std::filesystem::exists(tree.path("versions/v1/app.exe")));
 }
 
 TEST(AgentServiceTest, ResultMessagesCannotRunACommandOrRedirectReports)

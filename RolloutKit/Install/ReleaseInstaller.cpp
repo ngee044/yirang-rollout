@@ -182,10 +182,10 @@ namespace Install
 
 		const auto staging = (std::filesystem::path(releases_root()) / (std::string(kStagingPrefix) + release_id)).string();
 
-		std::filesystem::remove_all(staging, error);
-		if (error)
+		auto cleared = Storage::discard_directory(staging);
+		if (!cleared)
 		{
-			return std::unexpected(std::format("cannot clear staging directory '{}': {}", staging, error.message()));
+			return cleared;
 		}
 
 		std::filesystem::create_directories(staging, error);
@@ -779,9 +779,11 @@ namespace Install
 		return Storage::write_json_object(state_path(), root);
 	}
 
+	auto ReleaseInstaller::current_link(void) const -> std::string { return (std::filesystem::path(options_.service_root) / "current").string(); }
+
 	auto ReleaseInstaller::refresh_current_link(const std::string& release_id) const -> void
 	{
-		const auto link = std::filesystem::path(options_.service_root) / "current";
+		const auto link = std::filesystem::path(current_link());
 		const auto target = std::filesystem::path("releases") / release_id;
 
 		std::error_code ignored;

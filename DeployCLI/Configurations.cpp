@@ -119,6 +119,8 @@ namespace DeployCli
 
 	auto Configurations::config_values(void) const -> std::string { return config_values_; }
 
+	auto Configurations::request_id(void) const -> std::optional<std::string> { return request_id_; }
+
 	auto Configurations::load_warning(void) const -> std::optional<std::string> { return load_warning_; }
 
 	auto Configurations::validate_required(void) const -> std::expected<void, std::string>
@@ -130,7 +132,8 @@ namespace DeployCli
 
 		if (control_plane_url_.empty())
 		{
-			return std::unexpected("control_plane_url is required (set it in the configuration file or pass --control_plane_url)");
+			return std::unexpected(std::format("control_plane_url is required (set it in the configuration file or pass --control_plane_url){}",
+											   load_warning_ ? std::format(" — {}", *load_warning_) : ""));
 		}
 
 		return {};
@@ -160,21 +163,30 @@ namespace DeployCli
 	auto Configurations::load(void) -> void
 	{
 		File source;
-
+		std::error_code error;
 		std::expected<void, std::string> opened;
-		try
+		if (!std::filesystem::exists(config_path_, error))
 		{
-			opened = source.open(config_path_, std::ios::in | std::ios::binary, std::locale::classic());
+			opened = std::unexpected(error ? error.message() : "no such file");
 		}
-		catch (const std::exception& exception)
+		else if (std::filesystem::is_directory(config_path_, error))
 		{
-			load_warning_ = std::format("cannot open configuration file: {}", exception.what());
-			return;
+			opened = std::unexpected("is a directory");
 		}
-
+		else
+		{
+			try
+			{
+				opened = source.open(config_path_, std::ios::in | std::ios::binary, std::locale::classic());
+			}
+			catch (const std::exception& exception)
+			{
+				opened = std::unexpected(exception.what());
+			}
+		}
 		if (!opened)
 		{
-			load_warning_ = std::format("cannot open configuration file: {}", config_path_);
+			load_warning_ = std::format("cannot open configuration file '{}': {}", config_path_, opened.error());
 			return;
 		}
 
@@ -323,6 +335,8 @@ namespace DeployCli
 			config_values_ = configuration_values.value();
 		}
 
+		request_id_ = arguments.to_string("--request_id");
+
 		auto confirm_target = arguments.to_string("--confirm");
 		if (confirm_target != std::nullopt)
 		{
@@ -372,10 +386,11 @@ namespace DeployCli
 
 	auto positional_arguments(int32_t argc, const char* const argv[]) -> std::expected<std::vector<std::string>, std::string>
 	{
-		constexpr std::string_view options[]
-			= { "--config_path",	"--control_plane_url", "--api_token",	"--request_timeout_seconds", "--output_format", "--upload_file_list",  "--target_group",
-				"--s3_bucket",		"--s3_region",		   "--s3_endpoint", "--allow_insecure_tls",		 "--log_root_path", "--write_console_log", "--write_file_log",
-				"--write_interval", "--config_values",	   "--confirm" };
+		constexpr std::string_view options[] = { "--config_path",		"--control_plane_url", "--api_token",		   "--request_timeout_seconds",
+												 "--output_format",		"--upload_file_list",  "--target_group",	   "--s3_bucket",
+												 "--s3_region",			"--s3_endpoint",	   "--allow_insecure_tls", "--log_root_path",
+												 "--write_console_log", "--write_file_log",	   "--write_interval",	   "--config_values",
+												 "--confirm",			"--request_id" };
 		std::set<std::string_view> seen;
 		std::vector<std::string> positional;
 		for (int32_t index = 1; index < argc; ++index)

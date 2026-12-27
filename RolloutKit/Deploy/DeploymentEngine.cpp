@@ -143,6 +143,22 @@ namespace Deploy
 				return resumed;
 			}
 		}
+
+		if (before->restoring && (running() || (stop() && launch(before->active))) && await_ready())
+		{
+			auto confirmed = installer_->confirm_ready(before->active);
+			if (!confirmed)
+			{
+				return std::unexpected(std::format("cannot persist readiness of '{}': {}", before->active, confirmed.error()));
+			}
+			service_.on_stage("ready", before->active);
+			before = installer_->state();
+			if (!before)
+			{
+				return std::unexpected(before.error());
+			}
+		}
+
 		std::error_code error;
 		const auto installed = std::filesystem::is_directory(std::filesystem::symlink_status(installer_->release_directory(release_id), error));
 		const bool replacing_active = source && before->active == release_id;
@@ -180,13 +196,25 @@ namespace Deploy
 			return std::unexpected(std::format("replacement of '{}' is awaiting readiness, retry it or restart the agent before switching releases", before->active));
 		}
 
+		if (source && !std::filesystem::is_directory(*source, error))
+		{
+			return std::unexpected(std::format("version '{}' is not downloaded (expected '{}')", release_id, *source));
+		}
+		if (!source && !installed)
+		{
+			return std::unexpected(std::format("cannot roll back to '{}': it is not installed", release_id));
+		}
+
+		const bool needed_for_recovery = before->recovery == release_id || (before->pending_readiness && !before->restoring && before->previous == release_id);
+		const bool uses_installed = !source || (installed && !replacing_active && needed_for_recovery);
+		auto stoppable = validate_before_stop(uses_installed ? installer_->release_directory(release_id) : *source, true);
+		if (!stoppable)
+		{
+			return stoppable;
+		}
+
 		if (source)
 		{
-			if (!std::filesystem::is_directory(*source, error))
-			{
-				return std::unexpected(std::format("version '{}' is not downloaded (expected '{}')", release_id, *source));
-			}
-
 			if (installer_->options().require_verified_download)
 			{
 				auto program = Storage::regular_file(*source, service_.executable);
@@ -195,7 +223,6 @@ namespace Deploy
 					return std::unexpected(program.error());
 				}
 			}
-			const bool needed_for_recovery = before->recovery == release_id || (before->pending_readiness && !before->restoring && before->previous == release_id);
 			if (!replacing_active && needed_for_recovery)
 			{
 				auto unchanged = installer_->matches_download(release_id, *source);
@@ -217,10 +244,6 @@ namespace Deploy
 					return staged;
 				}
 			}
-		}
-		else if (!installed)
-		{
-			return std::unexpected(std::format("cannot roll back to '{}': it is not installed", release_id));
 		}
 
 		service_.on_stage("stop", release_id);
@@ -345,6 +368,12 @@ namespace Deploy
 
 	auto DeploymentEngine::complete_activation(const std::string& release_id, bool restoring) -> std::expected<void, std::string>
 	{
+		auto checkable = Health::NetworkProbe::validate(health_);
+		if (!checkable && running())
+		{
+			return checkable;
+		}
+
 		if (!handle_)
 		{
 			auto launched = launch(release_id);
@@ -406,7 +435,19 @@ namespace Deploy
 		}
 
 #endif
-		auto taken = supervisor_->adopt(Process::ProcessHandle{ recorded.value().process_id, recorded.value().start_token });
+		const Process::ProcessHandle instance{ recorded.value().process_id, recorded.value().start_token };
+		auto taken = supervisor_->adopt(instance);
+		if (!taken && taken.error() == Process::kRecordedDescendantsLeft)
+		{
+			auto cleaned = supervisor_->stop(instance, service_.stop_timeout);
+			if (!cleaned)
+			{
+				return std::unexpected(std::format("cannot stop the remaining processes of '{}': {}", recorded->release_id, cleaned.error()));
+			}
+			last_detail_ = std::format("the recorded instance of '{}' is gone and its remaining processes were stopped", recorded->release_id);
+
+			return clear_record();
+		}
 		if (!taken)
 		{
 			if (taken.error() != Process::kRecordedProcessGone)
@@ -420,7 +461,7 @@ namespace Deploy
 
 		handle_ = taken.value();
 
-		if (recorded.value().release_id == release_id)
+		if (recorded.value().release_id == release_id && !recorded->stopping)
 		{
 			last_detail_ = std::format("adopted the running instance of '{}' (pid {})", release_id, taken.value().id);
 
@@ -446,9 +487,11 @@ namespace Deploy
 			return {};
 		}
 
+		mark_stopping(true);
 		auto stopped = supervisor_->stop(handle_.value(), service_.stop_timeout);
 		if (!stopped)
 		{
+			mark_stopping(false);
 			return std::unexpected(stopped.error());
 		}
 
@@ -465,6 +508,55 @@ namespace Deploy
 		}
 
 		return Storage::validate_relative_path(service_.executable, "service.executable");
+	}
+
+	auto DeploymentEngine::validate_working_directory(const std::string& release_root) const -> std::expected<void, std::string>
+	{
+		if (service_.working_directory.empty())
+		{
+			return {};
+		}
+
+		std::error_code error;
+		std::filesystem::path directory(service_.working_directory);
+		const std::filesystem::path link(installer_->current_link());
+		const auto inside = directory.lexically_normal().lexically_relative(link.lexically_normal());
+		const bool follows_switch = !release_root.empty() && !inside.empty() && *inside.begin() != ".." && std::filesystem::is_symlink(link, error);
+		if (follows_switch)
+		{
+			directory = release_root / inside;
+		}
+		if (std::filesystem::is_directory(directory / ".", error))
+		{
+			return {};
+		}
+
+		const auto reason = error ? error.message() : "it is not a directory";
+
+		return std::unexpected(std::format("service.working_directory '{}' cannot be used: {}{}", service_.working_directory, reason,
+										   follows_switch ? std::format(" in '{}'", release_root) : ""));
+	}
+
+	auto DeploymentEngine::validate_before_stop(const std::string& release_root, bool switches_release) -> std::expected<void, std::string>
+	{
+		if (!running())
+		{
+			return {};
+		}
+
+		auto checkable = Health::NetworkProbe::validate(health_);
+		if (!checkable)
+		{
+			return checkable;
+		}
+
+		auto program = Storage::regular_file(release_root, service_.executable);
+		if (!program)
+		{
+			return std::unexpected(std::format("service.executable cannot be used in '{}': {}", release_root, program.error()));
+		}
+
+		return validate_working_directory(switches_release ? release_root : std::string());
 	}
 
 	auto DeploymentEngine::active_release_directory(void) const -> std::expected<std::string, std::string>
@@ -531,6 +623,12 @@ namespace Deploy
 			}
 		}
 
+		auto stoppable = validate_before_stop(installer_->release_directory(release_id), false);
+		if (!stoppable)
+		{
+			return stoppable;
+		}
+
 		service_.on_stage("stop", release_id);
 		auto stopped = stop();
 		if (!stopped)
@@ -570,6 +668,12 @@ namespace Deploy
 		if (!executable_valid)
 		{
 			return std::unexpected(executable_valid.error());
+		}
+
+		auto directory_valid = validate_working_directory();
+		if (!directory_valid)
+		{
+			return directory_valid;
 		}
 
 		std::error_code error;
@@ -707,6 +811,11 @@ namespace Deploy
 			loaded.boot_identity = std::string(root.at("boot_identity").as_string());
 		}
 
+		if (root.contains("stopping") && root.at("stopping").is_bool())
+		{
+			loaded.stopping = root.at("stopping").as_bool();
+		}
+
 		return loaded;
 	}
 
@@ -730,6 +839,7 @@ namespace Deploy
 		root["process_id"] = next.process_id;
 		root["start_token"] = static_cast<int64_t>(next.start_token);
 		root["boot_identity"] = next.boot_identity;
+		root["stopping"] = next.stopping;
 
 		return Storage::write_json_object(record_path(), root);
 	}
@@ -748,6 +858,16 @@ namespace Deploy
 			return Storage::sync_directory(installer_->options().service_root);
 		}
 		return {};
+	}
+
+	auto DeploymentEngine::mark_stopping(bool stopping) -> void
+	{
+		auto recorded = record();
+		if (recorded && recorded->process_id == handle_->id)
+		{
+			recorded->stopping = stopping;
+			(void)write_record(*recorded);
+		}
 	}
 
 	auto DeploymentEngine::make_probe(void) -> std::shared_ptr<Health::IHealthProbe>

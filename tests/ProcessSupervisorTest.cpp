@@ -3,6 +3,7 @@
 #include "TemporaryDirectory.h"
 
 #include "PosixProcessSupervisor.h"
+#include "PosixSystemControl.h"
 #include "ProcessIdentity.h"
 
 #include <chrono>
@@ -61,6 +62,30 @@ namespace
 	}
 
 	using TestSupport::TemporaryDirectory;
+}
+
+TEST(SystemControlTest, RebootIsScheduledOnlyWhenTheShutdownProgramAcceptsIt)
+{
+	const TemporaryDirectory tree;
+	const auto request = [&tree](const std::string& body, std::chrono::milliseconds timeout = std::chrono::seconds(30))
+	{
+		const auto program = tree.write("shutdown", "#!/bin/sh\n" + body + "\n");
+		std::filesystem::permissions(program, std::filesystem::perms::owner_all);
+		return schedule_reboot(program, timeout);
+	};
+
+	const auto accepted = request("echo \"$@\" > '" + tree.path("arguments") + "'");
+	EXPECT_TRUE(accepted.has_value()) << (accepted.has_value() ? "" : accepted.error());
+	EXPECT_EQ(tree.read("arguments"), "-r +1\n");
+	EXPECT_TRUE(request("sleep 2; exit 3", std::chrono::milliseconds(100)).has_value()) << "예약 시각까지 실행을 유지하는 shutdown 도 접수로 판정해야 한다";
+
+	const auto refused = request("exit 3");
+	ASSERT_FALSE(refused.has_value());
+	EXPECT_TRUE(refused.error().ends_with("exit code 3")) << refused.error();
+	const auto terminated = request("kill -TERM $$");
+	ASSERT_FALSE(terminated.has_value());
+	EXPECT_TRUE(terminated.error().contains("terminated by signal 15")) << terminated.error();
+	EXPECT_FALSE(schedule_reboot(tree.path("absent"), std::chrono::seconds(1)).has_value());
 }
 
 TEST(ProcessSupervisorTest, StartsAndStopsProcess)
@@ -162,7 +187,7 @@ TEST(ProcessSupervisorTest, StopsStubbornDescendantsWhenTheLeaderAlreadyExited)
 	PosixProcessSupervisor successor;
 	const auto adopted = successor.adopt(*handle);
 	ASSERT_FALSE(adopted.has_value());
-	EXPECT_NE(adopted.error(), kRecordedProcessGone);
+	EXPECT_EQ(adopted.error(), kRecordedDescendantsLeft);
 
 	const auto stopped = supervisor.stop(handle.value(), std::chrono::seconds(1));
 	ASSERT_TRUE(stopped.has_value()) << (stopped.has_value() ? "" : stopped.error());

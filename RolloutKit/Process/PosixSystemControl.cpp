@@ -6,6 +6,7 @@
 #include <cstring>
 #include <format>
 #include <string>
+#include <thread>
 
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -17,6 +18,7 @@ namespace Process
 	{
 
 		const char* const kShutdownCandidates[] = { "/sbin/shutdown", "/usr/sbin/shutdown", "/bin/shutdown" };
+		constexpr auto kScheduleTimeout = std::chrono::seconds(5);
 
 		auto locate_shutdown(void) -> std::string
 		{
@@ -45,11 +47,16 @@ namespace Process
 			return std::unexpected("cannot find an executable 'shutdown' in /sbin, /usr/sbin or /bin");
 		}
 
-		std::string program = shutdown_path;
+		return schedule_reboot(shutdown_path, kScheduleTimeout);
+	}
+
+	auto schedule_reboot(const std::string& program, std::chrono::milliseconds timeout) -> std::expected<void, std::string>
+	{
+		std::string executable = program;
 		std::string restart_flag = "-r";
 		std::string schedule = std::format("+{}", kRebootDelayMinutes);
 
-		char* arguments[] = { program.data(), restart_flag.data(), schedule.data(), nullptr };
+		char* arguments[] = { executable.data(), restart_flag.data(), schedule.data(), nullptr };
 
 		int report[2] = { -1, -1 };
 		if (::pipe(report) != 0)
@@ -105,7 +112,36 @@ namespace Process
 			int discarded = 0;
 			::waitpid(child, &discarded, 0);
 
-			return std::unexpected(std::format("cannot run '{}': {}", shutdown_path, std::strerror(child_errno)));
+			return std::unexpected(std::format("cannot run '{}': {}", program, std::strerror(child_errno)));
+		}
+
+		int status = 0;
+		const auto deadline = std::chrono::steady_clock::now() + timeout;
+		while (true)
+		{
+			const auto finished = ::waitpid(child, &status, WNOHANG);
+			if (finished == child)
+			{
+				break;
+			}
+			if (finished < 0 && errno != EINTR)
+			{
+				return std::unexpected(std::format("cannot confirm that '{}' scheduled the reboot: {}", program, std::strerror(errno)));
+			}
+			if (std::chrono::steady_clock::now() >= deadline)
+			{
+				return {};
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		}
+
+		if (WIFSIGNALED(status))
+		{
+			return std::unexpected(std::format("'{}' was terminated by signal {} before scheduling the reboot", program, WTERMSIG(status)));
+		}
+		if (WEXITSTATUS(status) != 0)
+		{
+			return std::unexpected(std::format("'{}' did not schedule the reboot: exit code {}", program, WEXITSTATUS(status)));
 		}
 
 		return {};
